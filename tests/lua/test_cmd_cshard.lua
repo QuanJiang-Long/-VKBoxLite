@@ -33,6 +33,9 @@ local RUN = false          -- poll.is_running()
 local CLEAR = 0            -- collector.clear_all 被叫了几次 (W:CBEGIN 腾水)
 local DROPC = 0            -- cfg.drop_cache 被叫了几次 (同上)
 local ALIAS = 0            -- iot.drop_alias_cache 被叫了几次 (同上)
+-- 模拟的 Lua 池已用字节。默认 270000(剩 ~37KB) = 一台水位正常的设备;
+--   「提交余量」那一节临时压低, 用完立刻还回来(见 ⑮b)。
+local MEM_USED = 270000
 
 local function fresh()
   writes, SAVED, NORM_FAIL, POLLL = {}, {}, nil, {}
@@ -49,7 +52,10 @@ package.preload["util"] = function()
              read = function() return "" end, on = function() end },
     json = { encode = mock.encode, decode = mock.decode },
     rtos = { meminfo = function(k)
-      if k == "lua" then return 307192, 287384, 307192 end
+      -- 2026-11-27: 这个数要落在"提交余量够"的一侧(剩下 ~37KB)。分片协议的
+      --   用例测的是收片/顺序/提交语义, 不该被 W:CBEGIN 的提交余量闸拦住;
+      --   那道闸自己的用例在下面「⑮b 提交余量」, 靠临时压低 MEM_USED 制造。
+      if k == "lua" then return 307192, MEM_USED, 307192 end
       return 198000, 76000, 90000
     end },
     -- ⚠️ iot 走的是 util.try, 不是 require —— 挂到 package.preload 上永远不
@@ -419,6 +425,28 @@ check("⑮ 会话没留下(再发片就是【没有会话】而不是【顺序�
 check("⑮ 轮询当场还回去了, 不让人干等 60 秒兜底",
     table.concat(POLLL, " ") == "stop start:poll:fskv", table.concat(POLLL, " "))
 check("⑮ 还回去是从 fskv 重读(不拿任何手上的表)", RUN == true, RUN)
+
+-- ===== 15b) 收得下这一行, 但提交完会把池子打死: 开场就拒 =====
+--   2026-11-27 真机: 60 点 7 片全 OK、CFINISH 也回 OK, 收尾 301624/307192、
+--   max 连续块 0 —— 紧接着前端那条 R:MODE 连 2KB 都编不出来, VM 被打死,
+--   设备重启, 而且重启后常落在更差的水位(296K/10K)上, 下一次保存再死一遍。
+--   现场看到的是"保存成功, 然后设备掉线"。这里在开场就把"提交完还剩多少"
+--   算清楚, 不够就【现在】拒绝(用户重启设备后立刻保存即可)。
+fresh()
+RUN = true
+MEM_USED = 300000          -- 只剩 ~7KB: 收 640B 那一行没问题, 提交必死
+local _, cneed = ask("W:CBEGIN=3,640")
+MEM_USED = 270000          -- 立刻还回来, 后面的用例还要正常水位
+check("⑮b 提交余量不够回 FAIL 且挂在自己的键上",
+    cneed:find("RET:FAIL:CBEGIN:剩", 1, true) ~= nil, string.format("%q", cneed))
+check("⑮b 说清是「这 3 片」不够", cneed:find("不够提交这 3 片", 1, true) ~= nil,
+    string.format("%q", cneed))
+check("⑮b 也说清要多少", cneed:find("要 ", 1, true) ~= nil, string.format("%q", cneed))
+check("⑮b 下一步还是「重启设备后立刻保存」", cneed:find("重启设备", 1, true) ~= nil,
+    string.format("%q", cneed))
+check("⑮b 轮询当场还回去了", table.concat(POLLL, " ") == "stop start:poll:fskv",
+    table.concat(POLLL, " "))
+check("⑮b 会话没留下", ask1(lines[2]):find("没有上传会话", 1, true) ~= nil, "见上一条")
 
 -- ===== 16) 静默兜底: 前端一去不回, 设备自己把轮询捡起来 =====
 fresh()

@@ -22,6 +22,17 @@ local guard = util.try("svc/guard")
 
 local M = {}
 
+-- Lua 池剩余字节(拿不到回 nil —— 单测/纯 5.1 里没有 rtos)。
+--   提交收尾要不要补一轮全量 GC 就看这个(见 commit_config 末尾)。
+local function lua_free()
+    if not rtos then return nil end
+    local ok, total, used = pcall(rtos.meminfo, "lua")
+    if ok and type(total) == "number" and type(used) == "number" then
+        return total - used
+    end
+    return nil
+end
+
 -- ⚠️ 12-fix-8 (2026-10-28): bus/poll 改成【惰性 require】(见 bus/ctrl.lua 的说明)。
 --   sniff 档不跑轮询, 这 14KB 常驻堆纯属白占; 而 sniff 档恰恰是现场崩的档位
 --   (Lua 堆 307192 字节, 池用满 98.6% -> VM exit 重启)。
@@ -920,6 +931,24 @@ local function reg_cmds()
     local UP_PIECES_MAX = 32      -- n 的上限: 32 片 x 每片几十行, 远超 128 点
     local UP_ROWS_MAX   = 200     -- 暂存行数上限(和 cfg.lua 的 MAX_REGS 同量级)
 
+    -- 提交余量闸 (2026-11-27 真机)。W:CBEGIN 原来只保证"能收下【一行】"
+    --   (max >= 片宽), 但收下不等于提交得完: 提交那一跳要
+    --     归一化(就地) + 落盘分片 + poll.start(计划/采集器/uart 1KB 缓冲)
+    --   60 点实测从 284152 一路走到 301624/307192, 收尾 max 掉到 **0**,
+    --   紧接着前端那条 R:MODE 连 2KB 都编不出来 -> VM 被打死 -> 设备重启,
+    --   而且重启后常落在更差的水位上(296K/10K), 于是下一次保存再死一遍。
+    --   现场看到的"保存成功但设备掉线/重启"就是这个。
+    --   这里在开场就把"提交完还剩多少"算清楚: 不够就【现在】拒绝, 让用户
+    --   重启设备后立刻保存(断电复位能把池子从 296K 拉回 264K), 而不是
+    --   收完 7 片、写完 flash、再把设备打死。
+    --   算式: 固定 12KB(poll.start + 计划 + 采集器 + 落盘临时) + 每行 96B
+    --   (实测 60 行 ≈ 5.4KB) + 7KB 留活路(提交完下一条命令还要能应答)。
+    --   片数只是行的上限估计(每片 <= 8 行), 宁可保守一点。
+    local function commit_free_need(n_pieces)
+        local rows = math.min(n_pieces * 8, UP_ROWS_MAX)
+        return 12 * 1024 + rows * 96 + 7 * 1024
+    end
+
     local function up_fail(i, why)
         log.warn("cmd", "CSHARD 第" .. i .. "片拒收:", why)
         return M.reply("RET:FAIL:CSHARD:" .. why)
@@ -965,9 +994,12 @@ local function reg_cmds()
         local did = make_room()
         hold_arm()
         local mx = max_block({ 1024, 2048, 3072, 4096, 6144, 8192 })
+        -- 腾完水之后的真实余量(和 mx 同一个时刻量, 两个数才互相印证)
+        local used2, total2 = lua_used()
+        local free2 = (used2 and total2) and (total2 - used2) or nil
         log.info("cmd", "分片上传开场 n=" .. n .. " mode=" .. tostring(up.mode)
             .. " 腾出[" .. table.concat(did, " ") .. "] max=" .. mx
-            .. " used=" .. tostring(used))
+            .. " used=" .. tostring(used) .. " free=" .. tostring(free2))
         if mx < budget then
             -- 腾完还是接不住: 会话作废, 轮询原样还回去, 一句话把现场原因讲清。
             --   这句话会直接弹给用户, 所以带着"下一步该干什么"
@@ -975,6 +1007,15 @@ local function reg_cmds()
             hold_restore("CBEGIN 水位不够")
             return M.reply("RET:FAIL:CBEGIN:腾完水仍接不住 " .. budget
                 .. "B 的单行(最大连续块只有 " .. mx .. "B), 重启设备后立刻保存, 或把表改小")
+        end
+        -- 提交余量闸: 收得下 != 提交得完(见 commit_free_need 的说明)
+        local need = commit_free_need(n)
+        if free2 and free2 < need then
+            up_reset("CBEGIN 提交余量不够")
+            hold_restore("CBEGIN 提交余量不够")
+            return M.reply("RET:FAIL:CBEGIN:剩 " .. math.floor(free2 / 1024)
+                .. "KB 不够提交这 " .. n .. " 片(要 " .. math.ceil(need / 1024)
+                .. "KB), 重启设备后立刻保存, 或把表改小")
         end
         -- max 一起回报: 现场下一次不用为了"到底剩多少"再单独跑一轮 R:MEM
         M.reply("RET:CBEGIN=OK max:" .. mx .. " used:" .. tostring(used))
@@ -1135,6 +1176,16 @@ local function reg_cmds()
         -- 成功: commit_config 里已按【新配置】把轮询起回来了, hold_restore 走到
         --   is_running() 那层守卫就是空操作 —— 它在这里的活只剩取消静默兜底
         hold_restore("CFINISH 提交")
+        -- 2026-11-27 真机: 提交完这一下是整场最贴顶的时刻 —— 60 点实测收尾
+        --   301624/307192, max 连续块掉到 **0**。base(CFINISH 那张表)、
+        --   归一化/落盘的临时串这时全是死对象; 不收, 就轮到"下一条命令"去撞:
+        --   前端那条 R:MODE 连 2KB 都编不出来 → VM 被打死 → 设备重启, 而且
+        --   重启后常落在更差的水位(296K/10K)上, 下一次保存再死一遍。
+        --   只在水位真的低时才收: 池子宽裕时这轮全量 GC 白花几十毫秒,
+        --   也会把 test_cmd_ctrace 钉的"小配置只多 freed 那一次 GC"弄丢
+        --   (那条走的是 W:CFG, 不经过这里)。
+        local free_now = lua_free()
+        if free_now and free_now < 16 * 1024 then collectgarbage("collect") end
         log.info("cmd", "分片上传提交完成 rows=" .. rows_n)
         -- ⚠️ 成功应答必须用【自己的键】RET:CFINISH。11-13 现场第一次分片保存
         --   就是这么骗人的: 设备 77.778s 已 rows=60 落盘并回了 RET:CFG=OK,

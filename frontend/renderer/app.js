@@ -24,6 +24,10 @@ const S = {
   open: false,         // 串口是否已打开
   busy: false,         // 是否有指令在等待应答
   pending: null,       // { cmd, resolve, timer, settle } 当前等待的应答
+  cfgUp: false,        // 正在上行配置(W:CBEGIN→CSHARD→CFINISH)期间为 true。
+                       //   设备在最紧的那几秒里最怕别的命令插进来分配内存
+                       //   (2026-11-27 真机: 60 点提交完 max 连续块 0, 这时
+                       //   再插一条 R:MODE/R:VAL 就是把它打死)。首页轮询让路。
   cfg: null,           // 设备返回的 poll 配置（含 regs）
   regs: [],            // 寄存器表 [{addr,count,name,alias,dtype}]
   cfgSnap: null,       // 485 表单+参数表上次「干净」状态的归一化快照（null = 无基线）
@@ -2591,6 +2595,9 @@ function startAutoRefresh() {
   //   return, 于是 5s 定时器次次跳过, 状态卡永远不重画(用户实测: 识别完成
   //   后卡片还显示"连接中/已断开")。排队等空闲最多 3s, 挤进轮询的间隙。
   homeTimer = setInterval(async () => {
+    // 上行配置期间不跑: 那几秒设备正贴着池底(60 点提交完 max 连续块 0),
+    //   首页这轮 R:MODE/R:VAL 插进去就是压死它的最后一根(见 S.cfgUp 的说明)
+    if (S.cfgUp) return;
     if (S.pending) {
       const t0 = Date.now();
       while (S.pending && Date.now() - t0 < 3000) {

@@ -560,6 +560,16 @@ async function openUpload(n, maxLine) {
 //   失败一律 throw，消息里带着"死在第几片"——现场要区分【设备拒收】和
 //   【某一片根本没送到】，这两件事的处理方式不一样
 async function writeCfgUp(cfg, regs) {
+  // 整场上行期间把首页轮询按住(见 app.js 里 S.cfgUp 的说明)
+  S.cfgUp = true;
+  try {
+    return await writeCfgUpInner(cfg, regs);
+  } finally {
+    S.cfgUp = false;
+  }
+}
+
+async function writeCfgUpInner(cfg, regs) {
   const whole = Protocol.Enc.writeCfg(Object.assign({}, cfg, { regs: regs }));
   const wholeSize = byteLen(whole);
   if (wholeSize <= SHARD_LIMIT) {
