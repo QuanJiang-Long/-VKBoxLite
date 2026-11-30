@@ -24,6 +24,17 @@ local M = {}
 
 
 
+local function lua_free()
+if not rtos then return nil end
+local ok, total, used = pcall(rtos.meminfo, "lua")
+if ok and type(total) == "number" and type(used) == "number" then
+return total - used
+end
+return nil
+end
+
+
+
 
 
 local poll_mod
@@ -920,6 +931,24 @@ local UP_PIECE_MAX  = 2048
 local UP_PIECES_MAX = 32      -- n 的上限: 32 片 x 每片几十行, 远超 128 点
 local UP_ROWS_MAX   = 200     -- 暂存行数上限(和 cfg.lua 的 MAX_REGS 同量级)
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+local function commit_free_need(n_pieces)
+local rows = math.min(n_pieces * 8, UP_ROWS_MAX)
+return 12 * 1024 + rows * 96 + 7 * 1024
+end
+
 local function up_fail(i, why)
 log.warn("cmd", "CSHARD 第" .. i .. "片拒收:", why)
 return M.reply("RET:FAIL:CSHARD:" .. why)
@@ -965,9 +994,12 @@ if iot and iot.hold then pcall(iot.hold, true) end
 local did = make_room()
 hold_arm()
 local mx = max_block({ 1024, 2048, 3072, 4096, 6144, 8192 })
+
+local used2, total2 = lua_used()
+local free2 = (used2 and total2) and (total2 - used2) or nil
 log.info("cmd", "分片上传开场 n=" .. n .. " mode=" .. tostring(up.mode)
 .. " 腾出[" .. table.concat(did, " ") .. "] max=" .. mx
-.. " used=" .. tostring(used))
+.. " used=" .. tostring(used) .. " free=" .. tostring(free2))
 if mx < budget then
 
 
@@ -975,6 +1007,15 @@ up_reset("CBEGIN 水位不够")
 hold_restore("CBEGIN 水位不够")
 return M.reply("RET:FAIL:CBEGIN:腾完水仍接不住 " .. budget
 .. "B 的单行(最大连续块只有 " .. mx .. "B), 重启设备后立刻保存, 或把表改小")
+end
+
+local need = commit_free_need(n)
+if free2 and free2 < need then
+up_reset("CBEGIN 提交余量不够")
+hold_restore("CBEGIN 提交余量不够")
+return M.reply("RET:FAIL:CBEGIN:剩 " .. math.floor(free2 / 1024)
+.. "KB 不够提交这 " .. n .. " 片(要 " .. math.ceil(need / 1024)
+.. "KB), 重启设备后立刻保存, 或把表改小")
 end
 
 M.reply("RET:CBEGIN=OK max:" .. mx .. " used:" .. tostring(used))
@@ -1135,6 +1176,16 @@ end
 
 
 hold_restore("CFINISH 提交")
+
+
+
+
+
+
+
+
+local free_now = lua_free()
+if free_now and free_now < 16 * 1024 then collectgarbage("collect") end
 log.info("cmd", "分片上传提交完成 rows=" .. rows_n)
 
 
