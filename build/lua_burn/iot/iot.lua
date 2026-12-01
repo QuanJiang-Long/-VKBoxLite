@@ -2371,6 +2371,7 @@ if S.hold then
 
 wait_kickable(500)
 elseif net_ready() then
+S.noready = 0        -- 能连了: 把"没网"的退避计数清零
 local ok, err = try_connect()
 if not ok then
 if err == "no sn" then
@@ -2398,7 +2399,15 @@ wait_kickable(wait_s * 1000)
 end
 end
 else
-wait_kickable(10000)
+
+
+
+
+
+
+local tries = (S.noready or 0) + 1
+S.noready = math.min(tries, 6)
+wait_kickable(math.min(10 * 2 ^ (tries - 1), 300) * 1000)
 end
 else
 

@@ -599,6 +599,16 @@ local up = { on = false, n = 0, got = 0, rows = {}, bytes = 0, mode = nil }
 
 
 
+local up_denied_at = 0
+local function now_s()
+local t = os and os.time and os.time()
+return type(t) == "number" and t or 0
+end
+
+
+
+
+
 local function up_reset(why, keep_hold)
 if up.on and up.got > 0 then
 log.info("cmd", "分片暂存作废:", why or "-", "已收 " .. up.got .. "/" .. up.n)
@@ -944,9 +954,17 @@ local UP_ROWS_MAX   = 200     -- 暂存行数上限(和 cfg.lua 的 MAX_REGS 同
 
 
 
-local function commit_free_need(n_pieces)
+
+
+
+
+
+
+
+local function commit_free_need(n_pieces, mode)
 local rows = math.min(n_pieces * 8, UP_ROWS_MAX)
-return 12 * 1024 + rows * 96 + 7 * 1024
+local base = (mode == "manual" or mode == "platform") and (16 * 1024) or (7 * 1024)
+return base + rows * 96
 end
 
 local function up_fail(i, why)
@@ -1004,19 +1022,23 @@ if mx < budget then
 
 
 up_reset("CBEGIN 水位不够")
+up_denied_at = now_s()          -- 见 CSHARD 第 1 片的兼容路
 hold_restore("CBEGIN 水位不够")
 return M.reply("RET:FAIL:CBEGIN:腾完水仍接不住 " .. budget
 .. "B 的单行(最大连续块只有 " .. mx .. "B), 重启设备后立刻保存, 或把表改小")
 end
 
-local need = commit_free_need(n)
+local need = commit_free_need(n, up.mode)
 if free2 and free2 < need then
 up_reset("CBEGIN 提交余量不够")
+up_denied_at = now_s()          -- 见 CSHARD 第 1 片的兼容路
 hold_restore("CBEGIN 提交余量不够")
 return M.reply("RET:FAIL:CBEGIN:剩 " .. math.floor(free2 / 1024)
 .. "KB 不够提交这 " .. n .. " 片(要 " .. math.ceil(need / 1024)
 .. "KB), 重启设备后立刻保存, 或把表改小")
 end
+
+up_denied_at = 0
 
 M.reply("RET:CBEGIN=OK max:" .. mx .. " used:" .. tostring(used))
 end)
@@ -1042,6 +1064,13 @@ if i == 1 and up.on and up.n == n and up.got == 0 then
 
 log.info("cmd", "第 1 片接上 CBEGIN 开的会话 n=" .. n .. " mode=" .. tostring(up.mode))
 elseif i == 1 then
+
+
+local dt = now_s() - up_denied_at
+if up_denied_at > 0 and dt >= 0 and dt < 30 then
+return up_fail(i, "开场刚被水位闸拒过(" .. dt
+.. " 秒前), 先重启设备再保存, 别跳过 W:CBEGIN")
+end
 
 
 
@@ -1216,8 +1245,18 @@ M.reg("R:REG", function()
 
 
 
-local pm = pollmod(true)
-local regs = pm and pm.get_regs() or nil
+
+
+local regs
+local pm = pollmod(false)
+if pm then regs = pm.get_regs() end
+if type(regs) ~= "table" or #regs == 0 then
+local slot = (ctrl.get_mode() == "platform") and SLOT_PULL or SLOT_POLL
+local loader = (slot == SLOT_PULL) and cfgstore.load_pull or cfgstore.load_poll
+local c, lerr = loader()
+if lerr then return M.reply("RET:FAIL:REG:" .. tostring(lerr)) end
+if c and type(c.regs) == "table" and #c.regs > 0 then regs = c.regs end
+end
 
 
 local ok, jerr = reply_array_stream("RET:REG=", regs or {})
