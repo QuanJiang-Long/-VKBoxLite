@@ -119,7 +119,9 @@ W:CSABORT                           → RET:CSABORT=OK         （放弃，退�
 | `da91bfb` | `R:REG` **不再拉 poll**（改读 flash，省 14KB）；余量闸**按档位算**（idle 7K / manual 16K 底座）；闸拒后 30 秒内禁止"第 1 片自己开会话"绕过；`iot` 无网**指数退避** 10s→5min；`mem_scale_e2e` 改 idle 导入 + 起轮询验证 | 前端打开 485 页就吃掉 14KB → 导入 60 点被闸拒；兼容路能绕过闸；291K 跑十几分钟复位 |
 | `f3f6dc2` | （当前 HEAD）烧录快照 = `da91bfb` | 工具口径 244KB，余 12KB |
 
-**当前 HEAD**：`f3f6dc2`（固件源码 `da91bfb`）。烧录目录：`build\lua_burn`。
+**烧录基线**：固件源码 `da91bfb`，快照提交 `f3f6dc2`（`build\lua_burn`，
+工具口径 244KB、余 12KB）。仓库 HEAD 还会往前走（文档提交不影响快照）；
+烧之前以 `build/lua_burn.stamp.txt` 里的 `git HEAD` 为准。
 
 ---
 
