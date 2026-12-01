@@ -82,8 +82,11 @@ package.preload["data/collector"] = function()
 end
 package.preload["iot/mqttcfg"] = function() return { load = function() return {} end } end
 package.preload["cfg"] = function()
-    return { load_poll = function() return { regs = {} } end,
-             load_pull = function() return { regs = {} } end,
+    -- 11-27: R:REG 没加载 poll 时改为【读 flash】, 所以这两个桩必须回同一份
+    --   寄存器表(真机上就是同一份: 轮询手里的表和 flash 里的一致)。
+    --   第 4 条把 REGS 清空时, 这里跟着回空表 —— 两条路的空表语义必须一样。
+    return { load_poll = function() return { regs = REGS } end,
+             load_pull = function() return { regs = REGS } end,
              load_alias = function() return { regs = {} } end,
              poll_src = function() return "poll" end,
              pull_src = function() return "pull" end,
@@ -113,14 +116,17 @@ local function ask(line)
     return table.concat(writes, "")
 end
 
--- ===== 0) 没人先加载 bus/poll 时, R:REG 要自己拉 (2026-11-26 真机) =====
--- 现场: ctrl 已经加载并跑着 poll(regs=60), 但 cmd 自己的 poll_tried 还是
---   false → pollmod(false) 回 nil → RET:REG=[] , 前端「从设备读取」读到
---   一张空表, 而 R:MODE 明明写着 regs=60。
+-- ===== 0) 没人先加载 bus/poll 时, R:REG 也要给 60 行, 而且【不许拉 poll】 =====
+-- 11-26 的现场是: ctrl 跑着 poll(regs=60), cmd 的 poll_tried 还是 false →
+--   pollmod(false) 回 nil → RET:REG=[]。当时的修法是 pollmod(true) 自己拉。
+-- 11-27 真机翻案: 自己拉等于前端一打开「手动配置」页就常驻 ~14KB(poll/mb/
+--   collector 整条链), 紧接着导入 60 点, W:CBEGIN 的余量只剩 ~21KB →
+--   被提交余量闸拒, 用户看到"保存失败"。现在: 没加载就读 flash,
+--   两条路都给同一份行, 一个字都不加载。
 check("0 前提: cmd 还没问过 bus/poll", cmd.poll_loaded() == false, "已经被拉进来了")
 local out0 = ask("R:REG")
-check("0 R:REG 自己把 bus/poll 拉进来", cmd.poll_loaded() == true, "poll 没被拉进来")
-check("0 有 60 行(不是 RET:REG=[])", out0:sub(1, 9) == "RET:REG=[" and #out0 > 100,
+check("0 R:REG 不把 bus/poll 拉进来", cmd.poll_loaded() == false, "poll 被拉进来了")
+check("0 照样给 60 行(从 flash 读, 不是 RET:REG=[])", out0:sub(1, 9) == "RET:REG=[" and #out0 > 100,
     string.format("%q", out0:sub(1, 30)))
 
 -- 把 bus/poll 拉进来: 真机开机起轮询时就有, 单测里借 W:RAWTEST 触发一次

@@ -2371,6 +2371,7 @@ local function task_main()
                 --   会影响用户正在看的平台数据
                 wait_kickable(500)
             elseif net_ready() then
+                S.noready = 0        -- 能连了: 把"没网"的退避计数清零
                 local ok, err = try_connect()
                 if not ok then
                     if err == "no sn" then
@@ -2398,7 +2399,15 @@ local function task_main()
                     end
                 end
             else
-                wait_kickable(10000)
+                -- 11-27 真机: 没有 SIM / 没注册时 net_ready() 会去问
+                --   mobile.csq(), 那一下在设备上要临时占 ~6KB(自己会还)。
+                --   60 点 manual 跑着时余量只有 ~16KB, 每 10 秒撞一次 ——
+                --   实测跑十几分钟后自己复位一次, 落在 296K 的坏水位上。
+                --   这里退避: 10s → 20s → 40s → … 封顶 5 分钟。有卡/有信号
+                --   的那一次会走上面的分支并把计数清零, 不影响正常重连速度。
+                local tries = (S.noready or 0) + 1
+                S.noready = math.min(tries, 6)
+                wait_kickable(math.min(10 * 2 ^ (tries - 1), 300) * 1000)
             end
         else
             -- cpu_percent 的忙碌占比: 每轮循环量一次干活耗时(不含 sys.wait),

@@ -447,6 +447,12 @@ check("⑮b 下一步还是「重启设备后立刻保存」", cneed:find("重�
 check("⑮b 轮询当场还回去了", table.concat(POLLL, " ") == "stop start:poll:fskv",
     table.concat(POLLL, " "))
 check("⑮b 会话没留下", ask1(lines[2]):find("没有上传会话", 1, true) ~= nil, "见上一条")
+-- 兼容路(老前端不发 W:CBEGIN, 第 1 片自己开会话)不能把闸绕过去。
+--   11-27 真机实测绕过去了: 闸回 FAIL, 前端照发第 1 片, 兼容路自己开会话,
+--   收完 7 片照样把设备打死 —— 闸等于没有。
+local cbypass = ask1(lines[1])
+check("⑮b 开场被拒后, 直接发第 1 片也开不了会话",
+    cbypass:find("开场刚被水位闸拒过", 1, true) ~= nil, string.format("%q", cbypass))
 
 -- ===== 16) 静默兜底: 前端一去不回, 设备自己把轮询捡起来 =====
 fresh()

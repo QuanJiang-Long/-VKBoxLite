@@ -133,7 +133,16 @@ function buildCfg(n) {
     await waitFor(async () => ((await ui()).open ? true : null), 12000);
     if (!(await ui()).open) throw new Error('打不开 ' + PORT + ': ' + (await ui()).stMsg);
 
-    if ((await ui()).mode !== 'manual') {
+    // ---- 导入时保持 idle ----
+    // 11-27 真机: 原来这里先切 manual 再导入。manual 下轮询常驻 ~14KB
+    //   (poll/mb/collector + 采集器缓存), 60 点提交要 21.8KB, 余量只剩
+    //   16KB → W:CBEGIN 的水位闸会(正确地)拒掉, 设备不会死, 但测不出
+    //   "能不能存进 60 点"。
+    //   真实用户第一次保存也在 idle(开机默认档): 导入存盘 → 再切 manual
+    //   起轮询。脚本按这条路走; 想测"轮询在跑时再存"的极限, 加 --manual
+    //   (预期 60 点会被闸拒 —— 那是有意为之, 不是失败)。
+    const wantManual = has('manual');
+    if (wantManual && (await ui()).mode !== 'manual') {
       await ev("document.querySelector('.tab-item[data-tab=\"tabMode\"]').click(); return 1");
       await sleepMs(400);
       await click('#mcPoll');
@@ -141,6 +150,8 @@ function buildCfg(n) {
       await waitFor(async () => ((await ui()).mode === 'manual' ? true : null), 15000);
       if ((await ui()).mode !== 'manual') throw new Error('切不到 manual: ' + (await ui()).stMsg);
     }
+    console.log('[前提] 导入时设备档位: ' + (await ui()).mode
+      + (wantManual ? '（--manual：轮询在跑）' : '（idle：和用户第一次保存一致）'));
 
     // 导入按钮在顶部工具栏，但用户实际是在「手动配置」页操作；
     // 脚本也走这条路径（顺带验证 renderRegTable(pre, true) 的强刷修复）。
@@ -159,6 +170,18 @@ function buildCfg(n) {
       }
     }
     console.log('[准备] 设备原有寄存器: ' + originalRows + (originalJson ? '（已导出原配置）' : ''));
+
+    // 导出之后才切 idle: W:MODE=idle 会清掉 flash 里的手动配置, 先导出再清。
+    //   轮询在跑(manual)时它的常驻 ~14KB 会把 60 点的提交余量压到闸线以下。
+    if (!wantManual && (await ui()).mode !== 'idle') {
+      await ev("document.querySelector('.tab-item[data-tab=\"tabMode\"]').click(); return 1");
+      await sleepMs(300);
+      await click('#mcIdle');
+      await autoConfirm(8000);
+      await waitFor(async () => ((await ui()).mode === 'idle' ? true : null), 15000);
+      await ev("const t = document.querySelector('.tab-item[data-tab=\"tabManual\"]'); if (t) t.click(); return 1");
+      await sleepMs(400);
+    }
 
     const importFile = async (file) => {
       await client.send('Page.setInterceptFileChooserDialog', { enabled: true });
@@ -295,6 +318,49 @@ function buildCfg(n) {
       const bad = results.find(r => !r.ok);
       console.log('最早失败规模: ' + bad.n + ' 点 —— ' + bad.err);
       exitCode = 1;
+    }
+
+    // ---- 起轮询: "存进去" != "跑得起来" ----
+    //   idle 导入只证明能存能读回。用户真正要的是 manual 下这些点在采。
+    //   切一次 manual, 核对 poll.regs, 再连读 5 次 R:VAL —— 60 点起轮询
+    //   是整场第二紧的时刻(第一紧是提交), 设备撑不住会在这里掉线。
+    if (!wantManual && !has('keep-config') && best) {
+      console.log('[起轮询] 切 manual, 验证 ' + best.n + ' 点能不能采 …');
+      await ev("document.querySelector('.tab-item[data-tab=\"tabMode\"]').click(); return 1");
+      await sleepMs(300);
+      await click('#mcPoll');
+      await autoConfirm(10000);
+      const manOk = await waitFor(async () => ((await ui()).mode === 'manual' ? true : null), 20000);
+      if (!manOk) {
+        console.log('[起轮询] ⚠ 切不到 manual（当前 ' + (await ui()).mode + '）');
+        exitCode = 1;
+      } else {
+        await sleepMs(2500);
+        const m = await cmd('R:MODE', 'MODE', 10000);
+        const poll = m.ok && m.data && m.data.poll;
+        const regs = poll && poll.regs;
+        const running = poll && poll.running;
+        let vals = 0, valErr = '';
+        for (let i = 0; i < 5; i++) {
+          const v = await cmd('R:VAL', 'VAL', 10000);
+          if (v.ok) vals++; else { valErr = String(v.err || v.raw || '').slice(0, 80); break; }
+          await sleepMs(1200);
+        }
+        const good = !!running && regs === best.n && vals === 5;
+        console.log('[起轮询] ' + (good ? 'OK' : 'FAIL')
+          + '  running=' + running + ' regs=' + regs + '（期望 ' + best.n + '）'
+          + '  R:VAL=' + vals + '/5' + (valErr ? '  ' + valErr : ''));
+        if (!good) exitCode = 1;
+        // 验证完立刻回到 idle: 后面的收尾(导回原配置/清空测试配置)要在
+        //   idle 下做 —— manual 下再导入 60 行同样会被水位闸拒
+        await ev("document.querySelector('.tab-item[data-tab=\"tabMode\"]').click(); return 1");
+        await sleepMs(300);
+        await click('#mcIdle');
+        await autoConfirm(8000);
+        await waitFor(async () => ((await ui()).mode === 'idle' ? true : null), 15000);
+        await ev("const t = document.querySelector('.tab-item[data-tab=\"tabManual\"]'); if (t) t.click(); return 1");
+        await sleepMs(400);
+      }
     }
 
     // ---- 收尾 ----

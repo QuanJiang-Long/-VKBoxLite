@@ -595,6 +595,16 @@ end
 --   落 ds_poll 还是 ds_pull, 上传途中切档会把这几十片送进另一个槽。
 local up = { on = false, n = 0, got = 0, rows = {}, bytes = 0, mode = nil }
 
+-- 上一次 W:CBEGIN 被水位闸拒掉的时刻(秒)。CSHARD 有一条"第 1 片自己开会话"的
+--   兼容路(给没有 W:CBEGIN 的老前端), 它【不过水位闸】—— 11-27 真机实测:
+--   闸把开场拒了, 前端照发第 1 片, 兼容路就自己开了会话, 收完 7 片照样
+--   把设备打死。所以拒绝后 30 秒内不许走那条兼容路。
+local up_denied_at = 0
+local function now_s()
+    local t = os and os.time and os.time()
+    return type(t) == "number" and t or 0
+end
+
 -- 会话作废。why 只进日志: 现场要能回答"我明明发了 8 片, 怎么说没会话",
 --   答案通常是"中间插了一条 W:MODE / W:CFG, 那 8 片是被谁清掉的"
 -- keep_hold=true: 会话虽然结束, 但 MQTT 闸门要继续盖着 —— 只有 CFINISH
@@ -941,12 +951,20 @@ local function reg_cmds()
     --   这里在开场就把"提交完还剩多少"算清楚: 不够就【现在】拒绝, 让用户
     --   重启设备后立刻保存(断电复位能把池子从 296K 拉回 264K), 而不是
     --   收完 7 片、写完 flash、再把设备打死。
-    --   算式: 固定 12KB(poll.start + 计划 + 采集器 + 落盘临时) + 每行 96B
-    --   (实测 60 行 ≈ 5.4KB) + 7KB 留活路(提交完下一条命令还要能应答)。
+    --   算式: 固定底座 + 每行 96B(实测 60 行 ≈ 5.4KB)。
+    --   固定底座 11-27 真机量出两档, 差一倍多, 不能用一个数:
+    --     · idle/sniff(轮询没在跑): 提交只写盘 + 换掉手里的行, 60 行实测
+    --       +5.6KB(272976 -> 278552)。底座取 7KB, 给分片编码/应答留活路。
+    --     · manual/platform(轮询在跑): 提交要停表、换行、按新配置重起;
+    --       旧行、新行、分片串、CFINISH 半截解码在 GC 前同时活着, 60 行
+    --       实测 +17.6KB(284152 -> 301624)。底座取 16KB。
+    --   ⚠️ 按"在跑"算会拒掉一台其实还救得回来的设备, 但按"没跑"算会在
+    --   在跑的设备上把 VM 打死 —— 宁可让用户重启后立刻保存(那时是 idle)。
     --   片数只是行的上限估计(每片 <= 8 行), 宁可保守一点。
-    local function commit_free_need(n_pieces)
+    local function commit_free_need(n_pieces, mode)
         local rows = math.min(n_pieces * 8, UP_ROWS_MAX)
-        return 12 * 1024 + rows * 96 + 7 * 1024
+        local base = (mode == "manual" or mode == "platform") and (16 * 1024) or (7 * 1024)
+        return base + rows * 96
     end
 
     local function up_fail(i, why)
@@ -1004,19 +1022,23 @@ local function reg_cmds()
             -- 腾完还是接不住: 会话作废, 轮询原样还回去, 一句话把现场原因讲清。
             --   这句话会直接弹给用户, 所以带着"下一步该干什么"
             up_reset("CBEGIN 水位不够")
+            up_denied_at = now_s()          -- 见 CSHARD 第 1 片的兼容路
             hold_restore("CBEGIN 水位不够")
             return M.reply("RET:FAIL:CBEGIN:腾完水仍接不住 " .. budget
                 .. "B 的单行(最大连续块只有 " .. mx .. "B), 重启设备后立刻保存, 或把表改小")
         end
         -- 提交余量闸: 收得下 != 提交得完(见 commit_free_need 的说明)
-        local need = commit_free_need(n)
+        local need = commit_free_need(n, up.mode)
         if free2 and free2 < need then
             up_reset("CBEGIN 提交余量不够")
+            up_denied_at = now_s()          -- 见 CSHARD 第 1 片的兼容路
             hold_restore("CBEGIN 提交余量不够")
             return M.reply("RET:FAIL:CBEGIN:剩 " .. math.floor(free2 / 1024)
                 .. "KB 不够提交这 " .. n .. " 片(要 " .. math.ceil(need / 1024)
                 .. "KB), 重启设备后立刻保存, 或把表改小")
         end
+        -- 开场真的过了才解除"禁止兼容路"的封印
+        up_denied_at = 0
         -- max 一起回报: 现场下一次不用为了"到底剩多少"再单独跑一轮 R:MEM
         M.reply("RET:CBEGIN=OK max:" .. mx .. " used:" .. tostring(used))
     end)
@@ -1042,6 +1064,13 @@ local function reg_cmds()
             --   时记下的模式换一遍、把刚腾好的空暂存再清一遍, 一点好处没有
             log.info("cmd", "第 1 片接上 CBEGIN 开的会话 n=" .. n .. " mode=" .. tostring(up.mode))
         elseif i == 1 then
+            -- 兼容路(老前端不发 W:CBEGIN): 它不过水位闸, 所以开场刚被拒过
+            --   的时候必须拦住 —— 否则闸等于没有(11-27 真机实测)
+            local dt = now_s() - up_denied_at
+            if up_denied_at > 0 and dt >= 0 and dt < 30 then
+                return up_fail(i, "开场刚被水位闸拒过(" .. dt
+                    .. " 秒前), 先重启设备再保存, 别跳过 W:CBEGIN")
+            end
             -- 第 1 片: 开新会话。同时记下【此刻】的模式 —— 落盘落在哪个槽
             --   是由模式决定的(commit_config 里按 get_mode 选 ds_poll/ds_pull),
             --   上传途中切档会把这 N 片送进另一个槽, 那才是真的灾难
@@ -1210,14 +1239,24 @@ local function reg_cmds()
     end)
 
     M.reg("R:REG", function()
-        -- poll 没加载 = 没起过轮询, 回空表即可(前端 manual 档下 poll 必然已加载)
-        -- ⚠️ 这里必须是 pollmod(true): cmd 自己的 poll_tried 只有被
-        --   pollmod(true) 打通过。11-26 真机 60 点现场: ctrl 已经加载并跑着
-        --   poll(regs=60), 但 cmd 从没问过 → pollmod(false) 回 nil →
-        --   RET:REG=[] , 前端"从设备读取"读到一张空表。模块已在
-        --   package.loaded 里, 这次 require 是命中缓存, 不额外占堆。
-        local pm = pollmod(true)
-        local regs = pm and pm.get_regs() or nil
+        -- 读配置【不该把 bus/poll 整条链拉进堆】。11-27 真机: 前端打开
+        --   「手动配置」页会并发 R:CFG + R:REG; 原来这里走 pollmod(true),
+        --   把 poll/mb/collector… 常驻进堆(~14KB)。紧接着导入 60 点,
+        --   W:CBEGIN 量到的余量只剩 ~21KB, 而提交要 21.8KB → 当场被闸拒,
+        --   用户看到"保存失败", 其实是"读了一下配置把地方占了"。
+        --   现在: 轮询在跑就用它手里的表(最准); 没跑就从 flash 读 ——
+        --   和提交同一条解码路径, 一个字都不加载。11-26 那个"R:REG 回 []"
+        --   的坑也顺带没了(flash 里有就一定有)。
+        local regs
+        local pm = pollmod(false)
+        if pm then regs = pm.get_regs() end
+        if type(regs) ~= "table" or #regs == 0 then
+            local slot = (ctrl.get_mode() == "platform") and SLOT_PULL or SLOT_POLL
+            local loader = (slot == SLOT_PULL) and cfgstore.load_pull or cfgstore.load_poll
+            local c, lerr = loader()
+            if lerr then return M.reply("RET:FAIL:REG:" .. tostring(lerr)) end
+            if c and type(c.regs) == "table" and #c.regs > 0 then regs = c.regs end
+        end
         -- 同 R:CFG: 拼不出来就如实报, 不许回 RET:REG={} 冒充"一个寄存器都没有";
         --   60 点整表 encode 要 ~7KB 连续块, 这里改成逐行 encode + 流式写。
         local ok, jerr = reply_array_stream("RET:REG=", regs or {})
