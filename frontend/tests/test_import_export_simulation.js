@@ -101,9 +101,14 @@ console.log('4. 测试档位守卫...');
 const sniffImportGuard = /S\.mode\s*===\s*'sniff'.*sniff 档无表单可导入/s.test(appJs);
 assertTrue(sniffImportGuard, 'sniff 档禁用导入 + toast 提示');
 
-// idle 档禁用导入
-const idleImportGuard = /S\.mode\s*===\s*'idle'.*idle 档无配置/s.test(appJs);
-assertTrue(idleImportGuard, 'idle 档禁用导入 + toast 提示');
+// 12-01: idle 档【允许】导入/导出。
+//   原因: 配置存的是 poll 槽, 与当前档位无关; 而 idle 档没加载轮询/采集链,
+//   60 点提交余量最宽(实测 idle 提交 +5.6KB / manual 提交 +17.6KB)。
+const idleImportAllowed = /S\.mode\s*===\s*'idle'\s*\?\s*'导入配置文件/.test(appJs);
+assertTrue(idleImportAllowed, 'idle 档允许导入(提示建议在 idle 下保存大表)');
+assertTrue(!/\|\|\s*S\.mode\s*===\s*'idle'/.test(appJs), 'idle 不在导入禁用条件里');
+assertTrue(!/\|\|\s*mode\s*===\s*'idle'/.test(appJs), 'syncTabs 里 idle 也不在禁用条件里');
+assertTrue(!/blocked\s*=\s*!open\s*\|\|\s*S\.mode\s*===\s*'idle'/.test(appJs), 'idle 档允许导出');
 
 // platform 档禁用导入
 const platformImportGuard = /isPlatform.*平台档配置从 MQTT 平台拉取/s.test(appJs);

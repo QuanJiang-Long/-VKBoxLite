@@ -594,27 +594,30 @@ function setPortState(open, path) {
   // btnImport 的 platform 档守卫要在 setPortState 之后跑, 否则会被覆盖
   // (syncTabs 现在是 mode 切换时调, 不是 port 切换时调, 所以这里手动补一下)
   // im-2: sniff 档也禁用导入 (sniff 档无表单可填, 导入会丢数据)
-  // im-3: idle 档也禁用导入 (idle 档无配置, 导入没意义, 应先进 manual 档)
+  // 12-01: idle 档【允许】导入。原来这里禁用（"idle 档无配置"）是个误解：
+  //   设备不管什么档，保存都写同一个 poll 槽（cmd 的 commit_config），
+  //   而 idle 档没加载轮询/采集链，正是 60 点提交余量最宽的时候
+  //   （实测 idle 提交 60 行只 +5.6KB，manual 下 +17.6KB）。
+  //   大表（>=40 点）建议流程: 空闲 idle 导入+保存 → 再切 manual 起轮询。
   if (el.btnImport) {
-    const blocked = !open || isPlatform(S.mode) || S.mode === 'sniff' || S.mode === 'idle';
+    const blocked = !open || isPlatform(S.mode) || S.mode === 'sniff';
     el.btnImport.disabled = blocked;
     el.btnImport.title = !open ? '请先连接串口' :
       isPlatform(S.mode) ? '平台档配置从 MQTT 平台拉取，不能导入' :
       S.mode === 'sniff' ? 'sniff 档无表单可导入, 请切到手动档' :
-      S.mode === 'idle' ? 'idle 档无配置, 请先切到手动档' :
+      S.mode === 'idle' ? '导入配置文件 (.json / .csv)；大表建议在 idle 下保存后再切 manual' :
       '导入配置文件 (.json / .csv)';
   }
   // im-3: btnExport 加 mode 守卫
   //   - platform 档: 开 (im-3 fix: 用户可导出平台拉下来的配置快照, 跟"导入禁用"语义不同)
-  //   - idle 档: 禁 (idle 档无配置可导出, 用户应先进 manual 档看/改表单)
+  //   - idle 档: 开 (12-01: 配置在 poll 槽, idle 下也能读出来导出)
   //   - manual 档: 开
   //   - sniff 档: 开 (im-2 已加, 走 manual 档 prefix 导出)
   if (el.btnExport) {
-    const blocked = !open || S.mode === 'idle';
+    const blocked = !open;
     el.btnExport.disabled = blocked;
-    el.btnExport.title = !open ? '请先连接串口' :
-      S.mode === 'idle' ? 'idle 档无配置, 请先切到手动档' :
-      '导出当前档配置 (sniff 档导 manual 档)';
+    el.btnExport.title = !open ? '请先连接串口'
+      : '导出当前档配置 (sniff 档导 manual 档)';
   }
   // 29-fix: 4 个 mode-card (mcIdle/mcPoll/mcPollpull/mcSniff) 变灰
   //   28-fix 用 applyMode 拦截 + toast, 但用户希望视觉上就灰
@@ -927,23 +930,23 @@ function syncTabs() {
   //   这里 mode 切换时也要保持灰 (避免 mode 切换把 setPortState 的灰给覆盖掉)
   if (el.btnImport) {
     // im-2: sniff 档也禁用导入 (sniff 档无表单可填, 导入会丢数据)
-    // im-3: idle 档也禁用导入 (idle 档无配置, 导入没意义, 应先进 manual 档)
-    const blocked = !S.open || isPlatform(mode) || mode === 'sniff' || mode === 'idle';
+    // 12-01: idle 不再禁用 —— 见 setPortState 里的说明（idle 保存余量最宽）
+    const blocked = !S.open || isPlatform(mode) || mode === 'sniff';
     el.btnImport.disabled = blocked;
     el.btnImport.title = !S.open ? '请先连接串口' :
       isPlatform(mode) ? '平台档配置从 MQTT 平台拉取，不能导入' :
       mode === 'sniff' ? 'sniff 档无表单可导入, 请切到手动档' :
-      mode === 'idle' ? 'idle 档无配置, 请先切到手动档' :
+      mode === 'idle' ? '导入配置文件 (.json / .csv)；大表建议在 idle 下保存后再切 manual' :
       '导入配置文件 (.json / .csv)';
   }
   // im-3: btnExport 加 mode 守卫 (syncTabs 里补, 跟 setPortState 同步)
   //   im-3 fix: platform 档允许导出 (用户可导出平台拉下来的配置快照)
+  //   12-01: idle 档也允许 (配置在 poll 槽, 导出走 R:CFG/R:REG, 与档位无关)
   if (el.btnExport) {
-    const blocked = !S.open || mode === 'idle';
+    const blocked = !S.open;
     el.btnExport.disabled = blocked;
-    el.btnExport.title = !S.open ? '请先连接串口' :
-      mode === 'idle' ? 'idle 档无配置, 请先切到手动档' :
-      '导出当前档配置 (sniff 档导 manual 档)';
+    el.btnExport.title = !S.open ? '请先连接串口'
+      : '导出当前档配置 (sniff 档导 manual 档)';
   }
   // 当前停留的栏目被藏掉时，落到首页 —— 否则界面会变成一片空白，
   // 用户以为程序卡死了（实际只是没有 active 的 tab-pane）
