@@ -1013,6 +1013,10 @@ local did = make_room()
 hold_arm()
 local mx = max_block({ 1024, 2048, 3072, 4096, 6144, 8192 })
 
+
+
+
+collectgarbage("collect")
 local used2, total2 = lua_used()
 local free2 = (used2 and total2) and (total2 - used2) or nil
 log.info("cmd", "分片上传开场 n=" .. n .. " mode=" .. tostring(up.mode)
@@ -1593,8 +1597,18 @@ end)
 
 M.reg("W:INFERWATCH", function(arg)
 local on = (arg == "1" or arg == "on" or arg == "true")
-local mon = monmod(true)
-if not mon then return M.reply("RET:FAIL:INFERWATCH:bus/mon 加载失败") end
+
+
+
+
+
+
+
+local mon = monmod(on)
+if not mon then
+if not on then return M.reply("RET:INFERWATCH=false") end
+return M.reply("RET:FAIL:INFERWATCH:bus/mon 加载失败")
+end
 mon.set_infer_watch(on)
 M.reply("RET:INFERWATCH=" .. tostring(on))
 end)

@@ -82,11 +82,14 @@ guard = mod("guard", ok, guard, "wdt 由 AON 托管")
 if guard then pcall(guard.init) end
 
 -- stage 2: SN (产线优先)
+-- ⚠️ 2026-12-01: init 必须在打这行之前跑。原来 state() 在 init 之前求值, 哪怕
+--   fskv 里 SN 好好的, 这行也永远打 "empty" —— 现场(和排查时)会把它读成
+--   "SN 丢了", 白怀疑一遍产线数据。现在先 init 再打, 打出来的就是真实状态。
 local ok, snc = pcall(require, "sn/sn")
+if snc then pcall(snc.init) end
 snc = mod("sn", ok, snc,
     snc and snc.state() == "ready" and ("sn=" .. tostring(_G.get_device_sn())) or "empty")
 if snc then
-    pcall(snc.init)
     pcall(snc.identity_init)
     if type(snc.on_change) == "function" then
         pcall(snc.on_change, function(sn, state)

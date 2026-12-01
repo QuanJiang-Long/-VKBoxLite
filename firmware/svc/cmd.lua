@@ -1012,7 +1012,11 @@ local function reg_cmds()
         local did = make_room()
         hold_arm()
         local mx = max_block({ 1024, 2048, 3072, 4096, 6144, 8192 })
-        -- 腾完水之后的真实余量(和 mx 同一个时刻量, 两个数才互相印证)
+        -- ⚠️ 2026-12-01 真机: max_block 最后一档 string.rep 出来的探针串在函数返回
+        --   那一刻还挂在栈上(没 GC 就是"活"的), 紧接着 lua_used() 会把那 8KB
+        --   算进"已用" —— 现场读出来"剩 11KB / 剩 12KB", 真实余量其实 ~19.5KB,
+        --   60 点被这条假水位误拒过两次。先收一轮再量, 两个数才是同一时刻的。
+        collectgarbage("collect")
         local used2, total2 = lua_used()
         local free2 = (used2 and total2) and (total2 - used2) or nil
         log.info("cmd", "分片上传开场 n=" .. n .. " mode=" .. tostring(up.mode)
@@ -1593,8 +1597,18 @@ local function reg_cmds()
     --   (见 frontend/renderer/app.js 的 onSerialLine)。
     M.reg("W:INFERWATCH", function(arg)
         local on = (arg == "1" or arg == "on" or arg == "true")
-        local mon = monmod(true)
-        if not mon then return M.reply("RET:FAIL:INFERWATCH:bus/mon 加载失败") end
+        -- ⚠️ 2026-12-01 真机: 关的时候【不许 load】。原来无条件 monmod(true),
+        --   而前端一开串口就发一条 W:INFERWATCH=0 来对齐状态 —— 于是 manual/
+        --   idle 档白白把 23.3KB 源的 bus/mon 拉进 Lua 堆, 且再也还不回去。
+        --   实测: 空 SN、没连前端 269088 → 连上前端(只多发了几条只读命令)
+        --   285152, +16KB; 而 60 点在 manual 档提交要 22KB, 当场从"够"变成
+        --   "剩 12KB 不够提交这 7 片"。关一个开关不该有这个代价。
+        --   关着的时候设备本来就没加载 mon, 直接回 false 就是真实状态。
+        local mon = monmod(on)
+        if not mon then
+            if not on then return M.reply("RET:INFERWATCH=false") end
+            return M.reply("RET:FAIL:INFERWATCH:bus/mon 加载失败")
+        end
         mon.set_infer_watch(on)
         M.reply("RET:INFERWATCH=" .. tostring(on))
     end)

@@ -82,11 +82,14 @@ guard = mod("guard", ok, guard, "wdt 由 AON 托管")
 if guard then pcall(guard.init) end
 
 
+
+
+
 local ok, snc = pcall(require, "sn/sn")
+if snc then pcall(snc.init) end
 snc = mod("sn", ok, snc,
 snc and snc.state() == "ready" and ("sn=" .. tostring(_G.get_device_sn())) or "empty")
 if snc then
-pcall(snc.init)
 pcall(snc.identity_init)
 if type(snc.on_change) == "function" then
 pcall(snc.on_change, function(sn, state)

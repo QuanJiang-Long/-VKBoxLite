@@ -494,7 +494,12 @@ async function togglePort() {
   startAutoRefresh();
   // 12-fix-6: 串口刚开, 设备那边的"推送开关"还停在旧状态(可能还开着,
   //   也可能关着)。按当前面板重新对一次: 开着 sniff 面板就开推送。
-  setInferWatch(S.sniffTabActive);
+  // 12-01: 【只在要开的时候发】。设备默认就是关, 开串口立刻发一条 =0 没有任何
+  //   作用, 但旧固件的 W:INFERWATCH 是无条件 monmod(true) —— 一条 =0 就把
+  //   23KB 的 bus/mon 拉进 Lua 堆, 实测 269K → 285K, 60 点提交当场差 16K。
+  //   固件也已经改成"关不 load", 两边都收口; 关的动作只在离开 sniff 面板时发
+  //   (见 activateTab 里的 setInferWatch(false))。
+  if (S.sniffTabActive) setInferWatch(true);
 }
 
 // 拉取配置按钮: 只在「poll（拉取配置）」模式出现。

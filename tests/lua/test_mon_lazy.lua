@@ -188,12 +188,26 @@ check("5 R:AUTODETECT 之后 mon 仍未加载", mon_loads == 0,
     "mon_loads=" .. tostring(mon_loads))
 
 -- ---- 6) sniff 专用路径才加载, 且加载后照常工作 ----
+-- 12-01: 契约改了 —— 关推送【不】加载 mon(前端开串口会发一条 =0 对齐状态,
+--   无条件加载会让 manual 档白背 23KB, 实测 269K→285K 顶掉 60 点提交)。
+--   现在: =0 且没加载 → 直接回 false, 不 require; =1 才 require。
 local out6 = ask("W:INFERWATCH=0")
-check("6 W:INFERWATCH 应答正常", out6:find("RET:INFERWATCH=", 1, true) ~= nil, out6)
-check("6 W:INFERWATCH 之后 mon 已加载", mon_loads == 1,
+check("6 W:INFERWATCH=0 应答正常", out6:find("RET:INFERWATCH=", 1, true) ~= nil, out6)
+check("6 W:INFERWATCH=0 不加载 mon(12-01 契约)", mon_loads == 0,
+    "mon_loads=" .. tostring(mon_loads))
+check("6 没加载时 mon_loaded() == false", cmd.mon_loaded() == false)
+
+local out6on = ask("W:INFERWATCH=1")
+check("6 W:INFERWATCH=1 应答正常", out6on:find("RET:INFERWATCH=", 1, true) ~= nil, out6on)
+check("6 W:INFERWATCH=1 才加载 mon", mon_loads == 1,
     "mon_loads=" .. tostring(mon_loads))
 check("6 cmd.mon_loaded() == true", cmd.mon_loaded() == true)
-check("6 W:INFERWATCH 把开关传给了 mon", MON._watch == false, tostring(MON._watch))
+check("6 W:INFERWATCH=1 把开关传给了 mon", MON._watch == true, tostring(MON._watch))
+
+local out6off = ask("W:INFERWATCH=0")
+check("6 已加载后 =0 仍然应答", out6off:find("RET:INFERWATCH=", 1, true) ~= nil, out6off)
+check("6 已加载后 =0 把开关关掉", MON._watch == false, tostring(MON._watch))
+check("6 已加载后 =0 不再重复 require", mon_loads == 1, "mon_loads=" .. tostring(mon_loads))
 
 local out6b = ask("R:FRAMES")
 check("6 R:FRAMES 仍能取到报文", out6b:find("RET:FRAMES=", 1, true) ~= nil, out6b)
