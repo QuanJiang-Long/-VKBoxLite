@@ -90,6 +90,38 @@ prepare → status=applied code=OK，返回候选凭证：
 > 凭证存在 `.local/pair_VL20061117001.json`（已 gitignore）。
 > 以后设备要连，要么用这份凭证（带外交付），要么让平台重置绑定后重新配对。
 
+### 1.3 ACL 实测：老 topic 一律不可用，越权订阅/发布直接踢连接
+
+用新凭证（`gwc_VL20061117001_v1`）试老协议 topic：
+
+| 动作 | 结果 |
+|---|---|
+| SUBSCRIBE `/sys/thing/gw/config/get/{sn}` | ❌ 连接被关闭（MQTT close 1005），不是回 `0x80` |
+| SUBSCRIBE `$vkbox/v1/b/{id}/c/1/command` | ✅ `rc=1` |
+| PUBLISH `/sys/thing/gw/config/hello/{sn}`（`onboardingMode=platform`） | ❌ 连接被关闭（1005） |
+| SUBSCRIBE 通配 `$vkbox/v1/b/{id}/c/+/command` | ❌ 连接被关闭（1005） |
+
+结论：
+
+1. **新凭证的 ACL 只放行 `$vkbox/v1/b/{bindingId}/...` 和配对 topic**，
+   老协议 `/sys/thing/gw/...` 一条都不通 —— 想"新连接 + 老 topic"混着用是不可能的。
+2. **越权不是返回 SUBACK 0x80，而是直接断连接**。固件里 topic 拼错一个字符
+   就会变成"连上→订阅→被踢→重连"的死循环，且日志里只看到断线。
+   所有 topic 必须由常量拼，且上线前逐条核对。
+
+### 1.4 未解：平台有配置，但 `desiredVersion=null`
+
+`config.report` 的回包始终是：
+
+```json
+{"reportedRevision":0,"desiredVersion":null,"appliedVersion":0,
+ "desiredFingerprint":null,"desiredGeneration":null,"locallyModified":false}
+```
+
+说明平台认为**这个 binding 上没有待下发配置**。而平台 UI 里确实配了东西。
+待确认：UI 里的配置是挂在 `c7fa4a07…` 这个 binding 上，还是挂在另一条网关记录/绑定上。
+（下一步：核对网关列表是否重复、连接状态是否"已连接"、详情里的 bindingId。）
+
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
 > 现象也会是"TCP 能连、TLS 无响应"（透明代理常见行为）。**需要在另一个网络
