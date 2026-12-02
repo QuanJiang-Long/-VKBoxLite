@@ -1,0 +1,203 @@
+# `$vkbox/v1` 统一配对协议 vs 现固件 — 差距清单
+
+> 依据：`D:\Downloads\第三方网关接入dz-MQTT交互指南-2026-12-01.md`
+> 结论时间：2026-12-02
+> 状态：**只做分析，未改固件**（有 3 个阻塞项要先拍板）
+
+---
+
+## 0. 一句话结论
+
+这不是"hello 改几个字段"，是**整套接入协议替换**：
+
+```
+现在:  连 MQTT(SN+密码) → hello 自述 → 等平台推 ConfigSnapshot → 轮询 → U4 上报
+新协议: HTTPS 领票 → prepare(临时连接) → activate(候选连接) → 正式连接
+        → config.report → node.register → telemetry → 处理 config.apply
+```
+
+`hello` 这个环节在新协议里**没有对应物**，直接删除。三条硬阻塞：
+
+| # | 阻塞 | 后果 |
+|---|---|---|
+| 1 | **8883 TLS 实测不通**（443 WSS 正常） | 传输层没定，写多少代码都上不了真机 |
+| 2 | **内存不够**：node.register 60 点要 ~25KB 连续块，现在只剩 17K | 必须先把瘦身做完 |
+| 3 | **老设备兼容性未定** | 决定要不要双协议并存，直接影响工作量 |
+
+---
+
+## 1. 传输层实测（2026-12-02，从开发机直连）
+
+| 目标 | 结果 |
+|---|---|
+| `dz.voltkun.com:443` TLS | ✅ TLS1.3，LE 证书 `CN=voltkun.com`（签发 `YE1`），2027-01-09 到期 |
+| `wss://dz.voltkun.com/mqtt` | ✅ `HTTP/1.1 101 Switching Protocols`，`sec-websocket-protocol: mqtt` |
+| `dz.voltkun.com:8883` TLS1.3 | ❌ 20s 无 ServerHello（TCP 能连上，之后黑洞） |
+| `dz.voltkun.com:8883` TLS1.2 | ❌ 同样超时 |
+| `dz.voltkun.com:8883` 明文 MQTT CONNECT | ❌ 6s 无任何响应（不是"明文监听"） |
+| `dz.voltkun.com:1883` | ✅ TCP 通（但文档明确平台不再接受明文） |
+| `POST /prod-api/iot/gateway/activation/claim` | ⚠️ HTTP 200 但 `{"code":500,"msg":"系统繁忙"}`（假 SN 和真 SN `VL20061117001` 都一样） |
+
+**关键矛盾**：现固件用 LuatOS `mqtt.create(host, port, ssl)`，它只做**裸 TCP / TLS**，
+**不支持 WebSocket**。所以：
+
+- 走 WSS(443) = 要自己实现 WS 客户端 + MQTT 帧，等于重写 MQTT 层 → 不现实；
+- 走 8883 = 平台侧必须修好/开放；
+- 走 stunnel = Air780EP 上跑不了（文档给 PC 网关的兜底方案，不适用）。
+
+→ **第一件事：让平台确认 8883 到底开没开。** 如果只是防火墙/LB 没放行，
+平台侧改配置即可，设备侧就是 `ssl=true` + 端口 8883，成本最小。
+
+---
+
+## 2. topic 对照表
+
+| 用途 | 现在 | 新协议 |
+|---|---|---|
+| 自述/报到 | `/sys/thing/gw/config/hello/{sn}` | **删除**，改 `config.report` |
+| 拉配置 | `/sys/thing/gw/config/get/{sn}` | **删除**，配置由 `config.apply` 下发 |
+| 应用回执 | `/sys/thing/gw/config/reply/{sn}` | `$vkbox/v1/b/{bindingId}/c/{ver}/result` |
+| 拓扑/子设备 | `/sys/thing/gw/info/post/{sn}` | `.../request` 的 `node.register` |
+| 数据上报 | `/sys/thing/node/property/post/{sn}-{n}` | `$vkbox/v1/b/{bindingId}/c/{ver}/telemetry/{nodeKey}` |
+| 网关资源 | `/sys/thing/gw/property/post/{sn}` | 同上，`nodeKey="gateway"` |
+| 指令下行 | `/sys/thing/gw/service/invoke/{sn}` | `.../command` |
+| 指令回执 | `/sys/thing/gw/function/post/{sn}` | `.../result` |
+| 属性设置 | `/sys/thing/gw/property/set/{sn}` | 并入 `.../command`（待平台确认） |
+| 属性读取 | `/sys/thing/gw/property/get/{sn}` | 并入 `.../command`（待平台确认） |
+| 配对临时连接 | 无 | `$vkbox/v1/pair/{ticketId}/{exchangeId}/request|reply` |
+
+---
+
+## 3. 报文信封（所有请求统一）
+
+```json
+{"protocolVersion":1,"requestId":"rq-xxx","bindingId":"b-xxx",
+ "credentialVersion":1,"operation":"<op>","issuedAt":<unix秒>,
+ "expiresAt":<unix秒>,"payload":{...}}
+```
+
+- `requestId` 要能对上回包（现在固件没有这个机制，要新增生成器 + 待回表）；
+- `issuedAt/expiresAt` 是**秒**，不是毫秒（遥测的 `sampledAt` 才是毫秒）；
+- 建议单独一个 `iot/vkmsg.lua` 拼装，别在 iot.lua 里散着写。
+
+---
+
+## 4. 新增持久化（ds_pair，约 400B）
+
+```lua
+{
+  exchangeId      = "...",   -- 首次生成后永不变（重启/断网复用）
+  ticketId        = "...",   -- claim 拿到的
+  ticketSecret    = "...",   -- 32 位一次性
+  brokerUrl       = "wss://dz.voltkun.com/mqtt",
+  bindingId       = "b-cand-9f01",
+  credentialVersion = 1,
+  clientId        = "vkbox-b-cand-9f01-c1",
+  username        = "gwc_VKBOX-DEMO-001_v1",
+  secret          = "...",   -- 候选密码，activate 后长期使用
+  expiresAt       = 1793600900,
+  state           = "paired", -- none/ticket/prepared/active
+}
+```
+
+- 现固件的 MQTT 凭证是用户填的 `user/pass`（`mqttcfg`），新协议是**平台签发**的，
+  两者要并存：手动档继续用用户填的，自动档用 ds_pair；
+- ⚠️ 这一份必须能扛住 LFS 自动格式化（见 project-status 6.2）。丢了就是重新配对，
+  现场没人会操作。
+
+---
+
+## 5. 改动点清单（按文件）
+
+| 文件 | 改动 | 量级 |
+|---|---|---|
+| `core/config.lua` | 新增 `VK_*` topic/超时常量；旧 `PLATFORM_*` 保留与否看兼容性 | 中 |
+| `iot/pair.lua`（新） | 配对状态机：claim → prepare → activate → config.report；重试/幂等/落盘 | 大（~400 行） |
+| `iot/vkmsg.lua`（新） | 信封拼装/解析、requestId 生成、待回表 | 中（~150 行） |
+| `iot/iot.lua` | `try_connect` 用 ds_pair 凭证；`build_subs` 换 response/command；删 hello/pull_step 握手；U4→telemetry；U2→node.register | 大（~500 行改） |
+| `iot/topo.lua` | 字段名换新协议（nodeKey/endpoint/model.properties[].modbus…），复用现有"一次成串"写法 | 中 |
+| `iot/pullcfg.lua` | `config.apply` 的 `configSnapshot` 结构变了（commInterfaces/tsl/devices） | 中 |
+| `svc/cmd.lua` | `R:IOT`/`R:MQTT` 加 pair 状态；新增 `W:PAIR` / `R:PAIR` | 小 |
+| `frontend` | 配对向导（领票/粘贴票据/配对进度），或"带外交付"页面 | 大（产品决策） |
+| 依赖 | HTTPS 客户端（claim）、SHA256（revision） | **待实测固件里有没有** |
+
+---
+
+## 6. 内存预算（这是最硬的约束）
+
+| 动作 | 连续块需求 | 现在余量 | 判定 |
+|---|---|---|---|
+| `node.register`（60 property） | ~12KB 串 + ~12KB 临时 ≈ **25KB** | 17K | ❌ |
+| `telemetry`（60 item） | ~5.5KB 串 + ~6KB 临时 ≈ **12KB** | 17K | ⚠️ 勉强，且每 5s 一次 |
+| TLS 握手（`ssl=true`） | 未知，估 +10~20KB 峰值 | 17K | ❌ 待实测 |
+| HTTPS claim | http 库常驻 + TLS | 17K | ❌ |
+
+对比现有 R:VAL（60 行，~11-12KB 临时）已经只剩 3-5K 余量 —— 新协议每一步都比它大。
+
+**结论：瘦身必须排在协议改造之前。** 目标余量 ≥ 35K（manual+60+MQTT）。
+
+---
+
+## 7. 三档差异怎么落
+
+新协议里**没有 `onboardingMode` 字段**，三档要落到 `node.register` 的：
+
+```json
+"source": "manual|sniff|platform",
+"owner": "local|platform",
+"acquisition": "active|passive"
+```
+
+| 档 | 建议取值 | 说明 |
+|---|---|---|
+| manual | `source=manual, owner=local, acquisition=active` | 本地手配表，主动轮询 |
+| platform | `source=platform, owner=platform, acquisition=active` | 配置由 `config.apply` 下发 |
+| sniff | `source=sniff, owner=local, acquisition=passive` | 旁听推断，不主动发请求 |
+
+⚠️ 这三个字段的合法取值**文档没写全**，必须找平台确认（见第 9 节问题 5）。
+
+---
+
+## 8. 重试 / 超时 / 幂等
+
+| 项 | 规则 | 现固件 |
+|---|---|---|
+| exchangeId | 落盘后**永不更换**，重启/断网复用 | 无 |
+| prepare/activate `expiresAt` | `issuedAt + 300s` | 无 |
+| 票据有效期 | 15 分钟（手工票据） | 无 |
+| claim 失败码 | `GATEWAY_NOT_REGISTERED` / `ALREADY_PAIRED` / `PAIRING_DISABLED` | 无 |
+| 正式连接 | `cleanSession=false` | 现在 `clean=true` |
+| telemetry | QoS1，无回复，只发 `quality=good` | U4 QoS1，无回复 |
+| config.apply | **必须**回 `result`，失败回 `partially_applied`/`failed` | U6 回执 |
+| credential.renew | 到期前 7 天内，幂等 | 无 |
+
+---
+
+## 9. 必须找平台确认的 6 个问题（可直接复制）
+
+1. **8883 是否已开放？** 我们实测：TCP 能连，但 TLS1.2/TLS1.3 都 20 秒收不到 ServerHello，
+   明文 MQTT CONNECT 也无响应；443 的 `wss://dz.voltkun.com/mqtt` 正常（101）。
+   请确认 8883 是没开、还是只对特定 SNI/IP 放行。
+2. **能否只用 8883（不用 WSS）？** 设备端 MQTT 库只支持裸 TCP/TLS，不支持 WebSocket。
+   如果必须 WSS，请给出设备侧可行方案（或确认 8883 修复时间）。
+3. **claim 端点返回 500**：`POST /prod-api/iot/gateway/activation/claim` 对已登记 SN
+   （`VL20061117001`）和未登记 SN 都返回 `{"code":500,"msg":"系统繁忙"}`，
+   而不是文档写的 `GATEWAY_NOT_REGISTERED`。是否需要鉴权头？还是端点没上线？
+4. **`node.register` 单节点 property 上限？** 60 个点能否拆成多条（同一 nodeKey 增量注册）？
+   一条 60 property 的报文约 12KB，设备内存吃不下。
+5. **sniff 档怎么表达？** `source/owner/acquisition` 的合法取值表是什么？
+6. **老协议还支持吗？** 现网已部署设备用的是 `/sys/thing/gw/...` + hello。
+   `$vkbox/v1` 是只对新设备，还是所有设备都要迁？`topic_format='v3'` 和 `unified` 什么关系？
+
+---
+
+## 10. 建议实施顺序
+
+1. **平台确认 8883**（阻塞，零代码成本）
+2. **瘦身**：把 manual+60 的余量从 17K 抬到 35K+（见 `docs/project-status.md` 任务 2）
+3. 新增 `ds_pair` + `iot/vkmsg.lua` + `iot/pair.lua`（只做配对，不动数据面）
+4. `node.register` + `telemetry` 数据面
+5. `config.apply` 下行
+6. 前端配对向导
+
+粗估：新增 ~800–1200 行 Lua，改 ~600 行，**在瘦身完成前不建议开工**。
