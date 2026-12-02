@@ -36,7 +36,12 @@
 | `dz.voltkun.com:8883` TLS1.2 | ❌ 同样超时 |
 | `dz.voltkun.com:8883` 明文 MQTT CONNECT | ❌ 6s 无任何响应（不是"明文监听"） |
 | `dz.voltkun.com:1883` | ✅ TCP 通（但文档明确平台不再接受明文） |
-| `POST /prod-api/iot/gateway/activation/claim` | ⚠️ HTTP 200 但 `{"code":500,"msg":"系统繁忙"}`（假 SN 和真 SN `VL20061117001` 都一样） |
+| `POST /prod-api/iot/gateway/activation/claim` | ⚠️ HTTP 200 但 `{"code":500,"msg":"系统繁忙"}`（假 SN 和真 SN `VL20061117001` 都一样；**该 SN 当时还没在平台备案**，备案后需复测） |
+
+> ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
+> 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
+> 现象也会是"TCP 能连、TLS 无响应"（透明代理常见行为）。**需要在另一个网络
+> （手机热点）复测一次**，才能断定是平台没开还是本地被墙。
 
 **关键矛盾**：现固件用 LuatOS `mqtt.create(host, port, ssl)`，它只做**裸 TCP / TLS**，
 **不支持 WebSocket**。所以：
@@ -175,14 +180,15 @@
 
 ## 9. 必须找平台确认的 6 个问题（可直接复制）
 
-1. **8883 是否已开放？** 我们实测：TCP 能连，但 TLS1.2/TLS1.3 都 20 秒收不到 ServerHello，
-   明文 MQTT CONNECT 也无响应；443 的 `wss://dz.voltkun.com/mqtt` 正常（101）。
-   请确认 8883 是没开、还是只对特定 SNI/IP 放行。
+1. **8883 是否已开放？** 我们从开发机网络实测：TCP 能连，但 TLS1.2/TLS1.3 都 20 秒
+   收不到 ServerHello，明文 MQTT CONNECT 也无响应；443 的
+   `wss://dz.voltkun.com/mqtt` 正常（101）。请确认 8883 是没开、还是只对特定
+   SNI/IP 放行；我们也会换一个网络出口（手机热点）复测，排除本地封端口。
 2. **能否只用 8883（不用 WSS）？** 设备端 MQTT 库只支持裸 TCP/TLS，不支持 WebSocket。
    如果必须 WSS，请给出设备侧可行方案（或确认 8883 修复时间）。
-3. **claim 端点返回 500**：`POST /prod-api/iot/gateway/activation/claim` 对已登记 SN
-   （`VL20061117001`）和未登记 SN 都返回 `{"code":500,"msg":"系统繁忙"}`，
-   而不是文档写的 `GATEWAY_NOT_REGISTERED`。是否需要鉴权头？还是端点没上线？
+3. **claim 端点返回 500**：`POST /prod-api/iot/gateway/activation/claim` 对未登记 SN
+   返回 `{"code":500,"msg":"系统繁忙"}`，而不是文档写的 `GATEWAY_NOT_REGISTERED`。
+   我们会在把 SN 登记到平台后再测一次；如果仍是 500，请确认是否需要鉴权头。
 4. **`node.register` 单节点 property 上限？** 60 个点能否拆成多条（同一 nodeKey 增量注册）？
    一条 60 property 的报文约 12KB，设备内存吃不下。
 5. **sniff 档怎么表达？** `source/owner/acquisition` 的合法取值表是什么？
