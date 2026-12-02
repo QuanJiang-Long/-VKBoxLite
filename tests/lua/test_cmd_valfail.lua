@@ -1,21 +1,25 @@
--- test_cmd_valfail.lua —— R:VAL 不许把"应答拼不出来"说成"设备里没有数据" (2026-11-13)
---                            + 60 点改流式 (2026-11-26)
+-- test_cmd_valfail.lua —— R:VAL 的应答契约 (2026-11-13 起, 2026-12-01 重写)
 --
--- 11-12 现场那两句互相打架:
---   E/mem  memory allocation failed total 307192, used 304848, alloc 4023
---   前端:  暂无数据: 设备可能未进入轮询模式
--- 真相是轮询【在跑】, 60 行数据都在缓存里, 只是 json.encode 那一步在池子见底
--- 时分配不出来 —— 而 jencode 的兜底是"回一坨 {}", 于是 RET:VAL={} 被读成"缓存
--- 空着"。两件事在应答里长一个样, 人就照着假的结论走了一轮。
+-- 历史:
+--   11-12 现场: 缓存里有 60 行, json.encode 在池子见底时抛 not enough memory,
+--     而 jencode 的兜底是回一坨 {} → RET:VAL={} 被前端读成"缓存空着"。
+--     两件事(拼不出来 / 本来没数据)在应答里长一个样。
+--   11-26: 改 each_by_addr + 逐行 encode + tx_stream。
+--   12-01 真机: 60 点 manual 档只剩 ~19KB 余量, 每秒 60 次 C 层 encode +
+--     512B table.concat 还是把池子顶死, 设备回
+--       RET:FAIL:handler error:not enough memory for buffer allocation
+--     (没有 "cmd.lua:行号" —— C 层 luaL_prepbuffsize 抛的, 说明死在
+--      concat/encode 那一步), 前端一条实时值都看不到。
 --
--- 11-26 真机又踩到同一处的另一半: 60 点 manual 档下 snapshot() 复制 60 张
---   5 字段表(≈11KB)再整段 encode, 18KB 余量时 RET:FAIL:handler error:
---   not enough memory, 前端每秒重试。现在改成 each_by_addr() 迭代 + 逐行
---   encode + tx_stream 流式写, 内存与点数无关 —— 本文件钉住这个新契约:
---   1) 行编码失败 → RET:FAIL:VAL:<真错误 池水位>, 一个字的 RET:VAL= 都不多发
---   2) 缓存确实是空的 → 仍回 RET:VAL=[] (新设备/没轮询就是这个样子)
---   3) 原因里不许有换行(应答是一整行的, 带 \n 会把后面所有帧的解析搅乱)
---   4) 60 行要发得出来, 且是流式(中间会分几次 uart.write)
+-- 现在的实现: 行 JSON 直接拼串 + 拼一行发一行, 完全不碰 json.encode,
+--   也不做 table.concat。本文件钉住这些契约:
+--   1) 60 行能一条不落地发出来, 而且【json.encode 坏了也照发】(不再依赖它)
+--   2) 缓存确实是空的 → RET:VAL=[] (新设备/没轮询就是这个样子)
+--   3) name/alias 里的引号、反斜杠、控制符按 JSON 规则转义(alias 可以是中文)
+--   4) 非有限值(nan/inf) 回 null —— 不许把 "nan" 原样发出去把整条应答弄坏
+--   5) 应答永远是一整行(中间不许有换行), 分多次写出去, 每次都不大
+--   6) 第一行就拼不出来 → 一个字的 RET:VAL= 都不发, 回 RET:FAIL:VAL:<原因 池水位>
+--   7) 发到一半才出错 → 补 \r\n 把半行收掉, 绝不冒充完整数据
 --
 -- 跑法: tools\run_lua_tests.bat test_cmd_valfail.lua
 
@@ -23,7 +27,8 @@ package.path = 'firmware/?.lua;firmware/?/init.lua;' .. package.path
 
 local writes = {}
 local ROWS = {}        -- collector 里的行(扁表: addr/value/ts/dtype/name)
-local ENC_FAIL = nil   -- 非 nil = json.encode 在这一步抛, 值就是 C 层那句话
+local BOOM_AT = nil    -- 非 nil = 迭代到第 N 行时抛错
+local BOOM_MSG = "迭代器炸了"
 local USED = 293544
 
 package.preload["util"] = function()
@@ -33,19 +38,13 @@ package.preload["util"] = function()
         uart = { VUART_0 = 4,
                  write = function(_, s) writes[#writes + 1] = s return #s end,
                  read = function() return "" end, on = function() end },
-        json = { encode = function(v)
-            -- error(msg, 0): 真机上 json.encode 是 C 函数, 抛出来的就是那句
-            --   原话、前面不带 "文件:行号:"。level 0 是替身必须像的地方
-            if ENC_FAIL then error(ENC_FAIL, 0) end
-            -- 行对象带 addr → 用它当标记, 便于数"到底发出去几行";
-            --   #v 只数数组部分, 对哈希表恒为 0, 不能拿来当标记
-            if type(v) == "table" and v.addr then return '{"a":' .. tostring(v.addr) .. '}' end
-            return '{"n":' .. #v .. '}'
+        json = { encode = function()
+            -- R:VAL 现在【不该】再走 json.encode。谁要是改回去, 这里立刻炸,
+            --   用例 ① 就会红 —— 这就是本文件最想钉住的一条。
+            error("R:VAL 不该再调 json.encode", 0)
         end, decode = function() return {} end },
         rtos = { meminfo = function(k)
             if k == "lua" then
-                -- USED<0 = 这一版拿不到水位(pcall 里直接抛), 用来验"取不到就
-                --   整段不追加", 而不是回个 0 让人读成"池子空着"
                 if USED < 0 then error("meminfo 不可用", 0) end
                 return 307192, USED, 307192
             end
@@ -65,8 +64,7 @@ package.preload["bus/ctrl"] = function()
     return { get_mode = function() return "manual" end, status = function() return {} end }
 end
 package.preload["bus/mon"] = function() return { is_detecting = function() return false end } end
--- collector: 真机那侧就两个入口 —— snapshot()(老) 和 each_by_addr()(新流式)。
---   这里把 each_by_addr 做成和真身同形状的闭包, 行数据不复制(返回引用)。
+-- collector: 和真身同形状 —— each_by_addr() 返回闭包, 行数据不复制(给引用)
 package.preload["data/collector"] = function()
     return {
         snapshot = function() return ROWS end,
@@ -74,6 +72,7 @@ package.preload["data/collector"] = function()
             local i = 0
             return function()
                 i = i + 1
+                if BOOM_AT and i == BOOM_AT then error(BOOM_MSG, 0) end
                 local r = ROWS[i]
                 if not r then return nil end
                 return r.name or ("R" .. i), r
@@ -118,66 +117,90 @@ end
 local function mkrows(n)
     local rows = {}
     for i = 1, n do
-        rows[i] = { addr = 100 + i, value = i, dtype = "uint16", name = "点" .. i, ts = 1700000000 + i }
+        rows[i] = { addr = 100 + i, value = i, dtype = "uint16",
+                    name = "点" .. i, ts = 1700000000 + i }
     end
     return rows
 end
 
--- ===== 1) 现场那一次: 60 行在缓存里, 应答编码不出来 =====
-ROWS, ENC_FAIL, USED = mkrows(60), "not enough memory for buffer allocation", 293544
+-- ===== 1) 60 行: json.encode 已经坏了, 应答照样要出 =====
+ROWS, BOOM_AT, USED = mkrows(60), nil, 293544
 local r1 = ask("R:VAL")
-check("① 改回 RET:FAIL:VAL:", r1.text:sub(1, 13) == "RET:FAIL:VAL:", string.format("%q", r1.text))
-check("① 带的是 C 层那句原话", r1.text:find("not enough memory", 1, true) ~= nil, string.format("%q", r1.text))
-check("① 带池水位(分清【拼不出来】和【没有数据】)",
-    r1.text:find("pool 293544/307192", 1, true) ~= nil, string.format("%q", r1.text))
-check("① 一个字的假 RET:VAL= 都没发", r1.text:find("RET:VAL=", 1, true) == nil, string.format("%q", r1.text))
-check("① 仍然是一整行", r1.text:sub(-2) == "\r\n" and not r1.text:sub(1, -3):find("\n", 1, true),
-    string.format("%q", r1.text))
--- M.reply = tx_frags{s, "\r\n"} 两段 → 2 次 write。多一次就说明流式那侧已经
---   往串口写过半张表了(那是绝对不能出现的)
-check("① 一行都没编码成功 => 只有 FAIL 那两段, 没写过半张表", #r1.writes == 2, #r1.writes)
+local body1 = r1.text:sub(1, -3)
+local n1 = 0
+for _ in body1:gmatch('"addr":%d+') do n1 = n1 + 1 end
+check("① 60 行一条不落(不再经过 json.encode)", n1 == 60, "数到 " .. n1)
+check("① 开头结尾像一条数组",
+    body1:sub(1, 9) == "RET:VAL=[" and body1:sub(-1) == "]",
+    string.format("%q", body1:sub(1, 20)))
+check("① 一整行(中间没有换行)", not body1:find("\n", 1, true), string.format("%q", body1))
+check("① 字段名和前端读的一致(name/addr/value/ts/dtype)",
+    body1:find('"name":"点1"', 1, true) and body1:find('"value":1', 1, true)
+    and body1:find('"dtype":"uint16"', 1, true),
+    string.format("%q", body1:sub(1, 120)))
+check("① 确实是分多次写出去的", #r1.writes >= 60, #r1.writes)
+check("① 每次写的段都不大(峰值 = 一行)",
+    (function() for _, s in ipairs(r1.writes) do if #s > 256 then return false end end return true end)(),
+    "有超过 256B 的段")
 
--- ===== 2) 原因太长/带换行: 截断且不搅乱后面的帧 =====
-ROWS, ENC_FAIL = mkrows(60), 'line1\r\n' .. string.rep("x", 200)
+-- ===== 2) 缓存真的是空的: 不许报失败 =====
+ROWS, BOOM_AT = {}, nil
 local r2 = ask("R:VAL")
-check("② 原因里的换行被换成空格", not r2.text:sub(1, -3):find("\n", 1, true), string.format("%q", r2.text))
-check("② 原因被截断(80B 原文 + 行号前缀 + 池水位)",
-    #r2.text <= 200, #r2.text)
+check("② 空缓存回 RET:VAL=[] (新设备本来就是这样)",
+    r2.text == "RET:VAL=[]\r\n", string.format("%q", r2.text))
 
--- ===== 3) 拿不到 meminfo: 少了水位这一段, 而不是拿 0 冒充 =====
-ROWS, ENC_FAIL, USED = mkrows(60), "not enough memory for buffer allocation", -1
+-- ===== 3) alias 里的引号/反斜杠/控制符要转义(alias 允许中文) =====
+ROWS = { { addr = 1, value = 7, dtype = "uint16", name = 'a"b\\c\nd', ts = 1 } }
 local r3 = ask("R:VAL")
-check("③ 失败原因照样回", r3.text:sub(1, 13) == "RET:FAIL:VAL:", string.format("%q", r3.text))
-check("③ 取不到水位就整段不报(不许用 0 冒充池子空着)",
-    r3.text:find("pool", 1, true) == nil, string.format("%q", r3.text))
+check("③ 引号被转义", r3.text:find('"name":"a\\"b', 1, true) ~= nil, string.format("%q", r3.text))
+check("③ 反斜杠被转义", r3.text:find('\\\\c', 1, true) ~= nil, string.format("%q", r3.text))
+check("③ 换行被转义成 \\n(不许真的换行)",
+    r3.text:find('\\nd', 1, true) ~= nil and not r3.text:sub(1, -3):find("\n", 1, true),
+    string.format("%q", r3.text))
 
--- ===== 4) 缓存真的是空的: 不许报失败 =====
-ROWS, ENC_FAIL = {}, nil
+-- ===== 4) 非有限值: 回 null, 不许把 "nan"/"inf" 原样发出去 =====
+ROWS = {
+    { addr = 1, value = 0 / 0, dtype = "float32", name = "v1", ts = 1 },
+    { addr = 2, value = math.huge, dtype = "float32", name = "v2", ts = 2 },
+}
 local r4 = ask("R:VAL")
-check("④ 空缓存回 RET:VAL=[] (新设备本来就是这样)", r4.text == "RET:VAL=[]\r\n", string.format("%q", r4.text))
+local n4 = 0
+for _ in r4.text:gmatch('"value":null') do n4 = n4 + 1 end
+check("④ nan/inf 都回 null", n4 == 2, string.format("%q", r4.text))
+check("④ 整条仍是合法形状(没有 nan/inf 这种 JSON 里不存在的写法)",
+    r4.text:sub(1, 9) == "RET:VAL=[" and not r4.text:find('"value":nan', 1, true)
+    and not r4.text:find('"value":inf', 1, true),
+    string.format("%q", r4.text))
 
--- ===== 5) 编码成功: 数据在, 应答就在; 60 行要能整条发出来 =====
-ROWS = mkrows(60)
+-- ===== 5) 第一行就炸: 一个字的 RET:VAL= 都不发, 回 FAIL + 池水位 =====
+ROWS, BOOM_AT, BOOM_MSG, USED = mkrows(60), 1, "not enough memory for buffer allocation", 293544
 local r5 = ask("R:VAL")
-local body5 = r5.text:sub(1, -3)
-local n5 = 0
-for _ in body5:gmatch('{"a":%d+}') do n5 = n5 + 1 end
-check("⑤ 60 行一条不落", n5 == 60, "数到 " .. n5)
-check("⑤ 开头结尾像一条数组", body5:sub(1, 9) == "RET:VAL=[" and body5:sub(-1) == "]", string.format("%q", body5:sub(1, 20)))
-check("⑤ 一整行(中间没有换行)", not body5:find("\n", 1, true), string.format("%q", body5))
-check("⑤ 确实是流式: 分多次写出去", #r5.writes >= 2, #r5.writes)
-check("⑤ 每次写的段都不大(峰值 = 一个 512B 缓冲)",
-    (function() for _, s in ipairs(r5.writes) do if #s > 1024 then return false end end return true end)(),
-    "有超过 1024B 的段")
+check("⑤ 改成 RET:FAIL:VAL:", r5.text:sub(1, 13) == "RET:FAIL:VAL:", string.format("%q", r5.text))
+check("⑤ 带的是那句真原因", r5.text:find("not enough memory", 1, true) ~= nil, string.format("%q", r5.text))
+check("⑤ 带池水位(分清【拼不出来】和【没有数据】)",
+    r5.text:find("pool 293544/307192", 1, true) ~= nil, string.format("%q", r5.text))
+check("⑤ 一个字的假 RET:VAL= 都没发", r5.text:find("RET:VAL=", 1, true) == nil, string.format("%q", r5.text))
+check("⑤ 仍然是一整行", r5.text:sub(-2) == "\r\n" and not r5.text:sub(1, -3):find("\n", 1, true),
+    string.format("%q", r5.text))
 
--- ===== 6) 没有 snapshot() 也能跑 (行数据不复制) =====
-package.loaded["data/collector"].snapshot = nil
+-- ===== 6) 发到一半才炸: 补 \r\n 收掉半行, 不许冒充完整数据 =====
+ROWS, BOOM_AT, BOOM_MSG = mkrows(60), 4, "半路炸了"
 local r6 = ask("R:VAL")
-check("⑥ 只靠 each_by_addr 就能出应答(不再依赖 snapshot 的副本)",
-    r6.text:sub(1, 9) == "RET:VAL=[" and #r6.text > 100, string.format("%q", r6.text:sub(1, 20)))
+check("⑥ 半张表不会被当成完整数组(结尾不是 ])",
+    r6.text:sub(-2) == "\r\n" and r6.text:sub(1, 9) == "RET:VAL=[" and r6.text:sub(-3) ~= "]\r\n",
+    string.format("%q", r6.text:sub(-30)))
+check("⑥ 已经发出去的行没被吞掉", r6.text:find('"addr":101', 1, true) ~= nil, string.format("%q", r6.text))
+check("⑥ 仍然是一整行", not r6.text:sub(1, -3):find("\n", 1, true), string.format("%q", r6.text))
+
+-- ===== 7) 没有 snapshot() 也能跑 (行数据不复制) =====
+ROWS, BOOM_AT = mkrows(60), nil
+package.loaded["data/collector"].snapshot = nil
+local r7 = ask("R:VAL")
+check("⑦ 只靠 each_by_addr 就能出应答(不再依赖 snapshot 的副本)",
+    r7.text:sub(1, 9) == "RET:VAL=[" and #r7.text > 100, string.format("%q", r7.text:sub(1, 20)))
 
 if failed > 0 then
     print(string.format("FAIL: %d 条不过 (%d 条)", failed, checked))
     os.exit(1)
 end
-print("PASS: R:VAL —— 流式出应答; 拼不出来就直说, 空缓存才叫没有数据")
+print("PASS: R:VAL —— 拼一行发一行; 不再碰 json.encode/table.concat; 拼不出来就直说, 空缓存才叫没有数据")

@@ -1272,35 +1272,82 @@ end
 if not ok then return M.reply("RET:FAIL:REG:" .. tostring(jerr)) end
 end)
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+local ESC = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b',
+['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+local function jstr(v)
+local s = tostring(v)
+if not s:find('[%c"\\]') then return '"' .. s .. '"' end
+local esc = s:gsub('[%c"\\]', function(c)
+return ESC[c] or string.format('\\u%04x', c:byte())
+end)
+return '"' .. esc .. '"'
+end
+
+
+local function jnum(v)
+if type(v) ~= "number" then return jstr(v) end
+if v ~= v or v == math.huge or v == -math.huge then return "null" end
+return tostring(v)
+end
+
 M.reg("R:VAL", function()
 
 
 
-
-
-
-
-
-
-local st = tx_stream("R:VAL")
-st.add("RET:VAL=[")
-local i = 0
+if rtos then
+local okm, total, used = pcall(rtos.meminfo, "lua")
+if okm and type(total) == "number" and type(used) == "number"
+and total - used < 32768 then
+pcall(collectgarbage, "collect")
+end
+end
+local started, i = false, 0
+local function put(s)
+if not started then
+started = true
+pcall(uart.write, UART_ID, "RET:VAL=[")
+end
+pcall(uart.write, UART_ID, s)
+end
+local ok, err = pcall(function()
 for alias, d in collector.each_by_addr() do
+local row = '{"name":' .. jstr(alias)
+.. ',"addr":' .. jnum(d.addr)
+.. ',"value":' .. jnum(d.value)
+.. ',"ts":' .. jnum(d.ts)
+.. ',"dtype":' .. jstr(d.dtype or "") .. '}'
+if i > 0 then put(",") end
+put(row)
 i = i + 1
-if i > 1 then st.add(",") end
-local s, e = jencode_err({ name = alias, addr = d.addr,
-value = d.value, ts = d.ts, dtype = d.dtype })
-if not s then
+end
+end)
+if not ok then
 
-local sent, msg = st.abort("第 " .. i .. " 行编码失败: " .. tostring(e))
-if not sent then return M.reply("RET:FAIL:VAL:" .. tostring(msg)) end
+
+if not started then
+return M.reply("RET:FAIL:VAL:第 1 行拼装失败: " .. brief(err) .. pool_tag())
+end
+
+
+pcall(uart.write, UART_ID, "\r\n")
+log.warn("cmd", "R:VAL 发送中途失败(第", i + 1, "行):", brief(err))
 return true
 end
-st.add(s)
-end
-st.add("]\r\n")
-st.flush()
-log.debug("cmd", "tx:", st.sent, "B:", "RET:VAL=(流式)")
+if i == 0 then return M.reply("RET:VAL=[]") end
+pcall(uart.write, UART_ID, "]\r\n")
 return true
 end)
 

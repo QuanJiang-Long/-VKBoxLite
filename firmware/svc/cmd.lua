@@ -1272,35 +1272,82 @@ local function reg_cmds()
         if not ok then return M.reply("RET:FAIL:REG:" .. tostring(jerr)) end
     end)
 
+    -- R:VAL 的行拼装 (2026-12-01, 真机 60 点 manual 又踩到内存)
+    --   11-26 改成 each_by_addr + 逐行 json.encode + tx_stream 之后, 60 点时
+    --   仍然是每秒 60 次 C 层 encode: 每行一张临时表 + 一份 encode 缓冲 +
+    --   每 512B 一次 table.concat。真机只剩 ~19KB 余量时实测:
+    --     RET:FAIL:handler error:not enough memory for buffer allocation
+    --   这句前面【没有 "cmd.lua:行号"】—— 它是 C 层 luaL_prepbuffsize 抛的,
+    --   也就是死在 table.concat / encode 那一步, 不是死在行编码的 pcall 里,
+    --   所以连"第几行编码失败"都报不出来。前端每秒都拿不到值, 界面上就是
+    --   "没有读到数据"。
+    --   现在: 行 JSON 直接拼串(一行只产出一个结果串, 不再有临时表/编码缓冲),
+    --   拼一行发一行(不攒 512B, 不做 table.concat), 峰值 = 一行 ≈ 100B。
+    --   name/dtype 来自 CSV/配置(alias 可以是中文、可以带引号), 照 JSON 规则
+    --   转义; 数字直接 tostring。
+    local ESC = { ['"'] = '\\"', ['\\'] = '\\\\', ['\b'] = '\\b',
+                  ['\f'] = '\\f', ['\n'] = '\\n', ['\r'] = '\\r', ['\t'] = '\\t' }
+    local function jstr(v)
+        local s = tostring(v)
+        if not s:find('[%c"\\]') then return '"' .. s .. '"' end
+        local esc = s:gsub('[%c"\\]', function(c)
+            return ESC[c] or string.format('\\u%04x', c:byte())
+        end)
+        return '"' .. esc .. '"'
+    end
+    -- 非有限值(nan/inf)在 JSON 里没有写法: 回 null(前端当"没值"), 不能把
+    --   "nan" 原样发出去 —— 那会让整条应答解析失败, 60 个点一起看不见。
+    local function jnum(v)
+        if type(v) ~= "number" then return jstr(v) end
+        if v ~= v or v == math.huge or v == -math.huge then return "null" end
+        return tostring(v)
+    end
+
     M.reg("R:VAL", function()
-        -- 编码不出来时必须单独报, 不能回 RET:VAL={} —— 见上面 jencode_err 的
-        -- 说明: 那会把"应答拼不出来"说成"设备里没有数据"
-        --
-        -- 2026-11-26 真机: 60 点 manual 档下这条每秒一次, snapshot() 先复制
-        --   60 张 5 字段表(≈11KB), 再整段 json.encode(≈5.4KB + 临时串),
-        --   18KB 余量时实测 RET:FAIL:handler error:not enough memory, 前端
-        --   读不到值还每秒重试。改成和 R:CFG / R:REG 同一条路子:
-        --   逐行 encode + tx_stream 流式写, 内存与点数无关。
-        --   行的来源换成 each_by_addr() 的迭代器 —— 不复制行数据。
-        local st = tx_stream("R:VAL")
-        st.add("RET:VAL=[")
-        local i = 0
-        for alias, d in collector.each_by_addr() do
-            i = i + 1
-            if i > 1 then st.add(",") end
-            local s, e = jencode_err({ name = alias, addr = d.addr,
-                                       value = d.value, ts = d.ts, dtype = d.dtype })
-            if not s then
-                -- e 已经过 brief() + pool_tag(): 单行、≤80B、带池水位
-                local sent, msg = st.abort("第 " .. i .. " 行编码失败: " .. tostring(e))
-                if not sent then return M.reply("RET:FAIL:VAL:" .. tostring(msg)) end
-                return true
+        -- 余量紧就先收一轮: 这条每秒一次, 一轮要 ~6KB 小串垃圾, 而 Lua 的
+        --   增量 GC 在这种"C 函数密集"的循环里插不进手(真机 19KB 余量就是
+        --   这么死的)。判据用真实池水位, 不用 collectgarbage("count")(少报 1/3)。
+        if rtos then
+            local okm, total, used = pcall(rtos.meminfo, "lua")
+            if okm and type(total) == "number" and type(used) == "number"
+                and total - used < 32768 then
+                pcall(collectgarbage, "collect")
             end
-            st.add(s)
         end
-        st.add("]\r\n")
-        st.flush()
-        log.debug("cmd", "tx:", st.sent, "B:", "RET:VAL=(流式)")
+        local started, i = false, 0
+        local function put(s)
+            if not started then
+                started = true
+                pcall(uart.write, UART_ID, "RET:VAL=[")
+            end
+            pcall(uart.write, UART_ID, s)
+        end
+        local ok, err = pcall(function()
+            for alias, d in collector.each_by_addr() do
+                local row = '{"name":' .. jstr(alias)
+                    .. ',"addr":' .. jnum(d.addr)
+                    .. ',"value":' .. jnum(d.value)
+                    .. ',"ts":' .. jnum(d.ts)
+                    .. ',"dtype":' .. jstr(d.dtype or "") .. '}'
+                if i > 0 then put(",") end
+                put(row)
+                i = i + 1
+            end
+        end)
+        if not ok then
+            -- 一行都没发出去 → 还能干干净净回一条 FAIL(带池水位), 别让前端
+            --   把"拼不出来"读成"设备里没有数据"
+            if not started then
+                return M.reply("RET:FAIL:VAL:第 1 行拼装失败: " .. brief(err) .. pool_tag())
+            end
+            -- 已经发了半张表: 补个换行把这一行收掉(前端按解析失败重试),
+            --   绝不把半张表当完整数据发
+            pcall(uart.write, UART_ID, "\r\n")
+            log.warn("cmd", "R:VAL 发送中途失败(第", i + 1, "行):", brief(err))
+            return true
+        end
+        if i == 0 then return M.reply("RET:VAL=[]") end
+        pcall(uart.write, UART_ID, "]\r\n")
         return true
     end)
 
