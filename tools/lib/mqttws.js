@@ -76,11 +76,11 @@ class MqttWs {
       if (this.buf.length < i + len) return;
       const body = this.buf.slice(i, i + len);
       this.buf = this.buf.slice(i + len);
-      this._dispatch((h >> 4) & 0x0f, body);
+      this._dispatch((h >> 4) & 0x0f, h & 0x0f, body);
     }
   }
 
-  _dispatch(type, body) {
+  _dispatch(type, flags, body) {
     if (type === 2) { // CONNACK
       const w = this.waiters.get(0);
       if (w) { this.waiters.delete(0); w.resolve(body[1]); }
@@ -99,18 +99,18 @@ class MqttWs {
       return;
     }
     if (type === 3) { // PUBLISH
+      const qos = (flags >> 1) & 3;
       const n = (body[0] << 8) | body[1];
       const topic = body.slice(2, 2 + n).toString("utf8");
-      const qos = (0); // 我们只订阅 qos1，这里按剩余部分猜
       let off = 2 + n;
-      // 带 packetId 的（qos>0）无法从 fixed header 之外判断，保守跳过 2 字节
-      // 平台下发一般是 qos1，所以这里跳过 2 字节 packetId
-      let payload;
-      if (off + 2 <= body.length) {
-        const maybe = body.slice(off + 2).toString("utf8");
-        if (maybe.trimStart().startsWith("{")) { payload = maybe; off += 2; }
-        else payload = body.slice(off).toString("utf8");
-      } else payload = body.slice(off).toString("utf8");
+      let pid = null;
+      if (qos > 0) { pid = (body[off] << 8) | body[off + 1]; off += 2; }
+      const payload = body.slice(off).toString("utf8");
+      // ⚠️ QoS1 必须回 PUBACK，否则 broker 每 30s 重投同一帧
+      // （实测：不 PUBACK 时平台把同一条 config.report 回包重发了十几遍）
+      if (qos === 1 && pid !== null) {
+        try { this.ws.send(Buffer.from([0x40, 0x02, (pid >> 8) & 0xff, pid & 0xff])); } catch (e) { }
+      }
       if (this.onPub) this.onPub(topic, payload);
       return;
     }

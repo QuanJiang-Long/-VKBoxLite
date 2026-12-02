@@ -109,18 +109,43 @@ prepare → status=applied code=OK，返回候选凭证：
    就会变成"连上→订阅→被踢→重连"的死循环，且日志里只看到断线。
    所有 topic 必须由常量拼，且上线前逐条核对。
 
-### 1.4 未解：平台有配置，但 `desiredVersion=null`
+### 1.4 已解：点「发布配置」后 `config.apply` 下发（但快照里没有点表）
 
-`config.report` 的回包始终是：
+之前 `desiredVersion` 一直是 `null`，不是 binding 挂错，而是**平台侧没点「发布配置」**。
+指南第 53–55 行写的就是这个动作。12-02 05:00:26 点了之后立刻收到：
 
 ```json
-{"reportedRevision":0,"desiredVersion":null,"appliedVersion":0,
- "desiredFingerprint":null,"desiredGeneration":null,"locallyModified":false}
+{"operation":"config.apply","requestId":"c534ca2e…",
+ "payload":{"targetVersion":12,"baseRevision":0,"scope":["node:1"],
+ "configSnapshot":{
+   "version":"1.0.0","timestamp":1796187626809,
+   "commInterfaces":[{"interfaceName":"1","interfaceType":"mbRTUClient","sortOrder":0,"enabled":1,
+     "param":{"parity":"none","unitId":1,"timeout":3000,"baudRate":"9600",
+              "dataBits":"8","stopBits":"1","serialPort":"1"}}],
+   "collInterfaces":[{"collIndex":0,"collInterfaceName":"1","commInterfaceName":"1",
+     "pollPeriod":1,"offlinePeriod":300,"retryMaxCnt":0,"enabled":"1"}],
+   "deviceTSL":[], "reportServices":[]},
+ "deleteResourceIds":[]}}
 ```
 
-说明平台认为**这个 binding 上没有待下发配置**。而平台 UI 里确实配了东西。
-待确认：UI 里的配置是挂在 `c7fa4a07…` 这个 binding 上，还是挂在另一条网关记录/绑定上。
-（下一步：核对网关列表是否重复、连接状态是否"已连接"、详情里的 bindingId。）
+**结论：**
+
+1. 下行链路完全通，配置能推到设备。
+2. 但这份快照里 **`deviceTSL` 是空数组** —— 只有 1 个串口（9600/8/N/1、unitId=1）
+   和轮询参数（pollPeriod=1s、offlinePeriod=300s），**没有任何设备/点位表**。
+   平台 UI 上"配了"的 60 个点没有进这份配置。
+3. 平台实际字段名与指南示例**不一致**，固件解析必须按实际报文写，不能照文档抄：
+
+   | 指南 | 平台实际下发 |
+   |---|---|
+   | `commInterfaces[].name/type/enable` | `interfaceName/interfaceType/enabled` |
+   | `param.portName` / `parity:"N"` | `param.serialPort` / `parity:"none"` |
+   | `tsl.properties[]` | `deviceTSL[]` |
+   | `devices[]` | 本次为空（字段都没出现） |
+
+4. 另一个坑：**QoS1 必须回 PUBACK**。探针一开始没回，平台把同一条
+   `config.apply` / `config.report` 回包**每 30 秒重投一次**，重投了十几遍。
+   固件侧同样必须回 PUBACK，否则会一直收到同一条命令。
 
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
