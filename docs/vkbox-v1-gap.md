@@ -20,7 +20,7 @@
 
 | # | 阻塞 | 后果 |
 |---|---|---|
-| 1 | **8883 TLS 实测不通**（443 WSS 正常） | 传输层没定，写多少代码都上不了真机 |
+| 1 | **平台只发 `wss://`，固件 MQTT 库不支持 WebSocket**；8883 从本机网络不可达（待换网络复测） | 传输层没定，写多少代码都上不了真机 |
 | 2 | **内存不够**：node.register 60 点要 ~25KB 连续块，现在只剩 17K | 必须先把瘦身做完 |
 | 3 | **老设备兼容性未定** | 决定要不要双协议并存，直接影响工作量 |
 
@@ -36,7 +36,29 @@
 | `dz.voltkun.com:8883` TLS1.2 | ❌ 同样超时 |
 | `dz.voltkun.com:8883` 明文 MQTT CONNECT | ❌ 6s 无任何响应（不是"明文监听"） |
 | `dz.voltkun.com:1883` | ✅ TCP 通（但文档明确平台不再接受明文） |
-| `POST /prod-api/iot/gateway/activation/claim` | ⚠️ HTTP 200 但 `{"code":500,"msg":"系统繁忙"}`（假 SN 和真 SN `VL20061117001` 都一样；**该 SN 当时还没在平台备案**，备案后需复测） |
+| `POST /prod-api/iot/gateway/activation/claim` | ✅ HTTP 200 `code=200`，返回 `ticketInfoJson`（SN 备案后复测通过，12-02） |
+
+### 1.1 端到端实测（电脑直连，不经过设备）
+
+`tools/mqtt_probe.js` 跑通了前两步：
+
+```
+claim  → ticketId=vkbox-pair-xxx  expectedSn=VL20061117001  expiresIn=900s
+         brokerUrl = wss://dz.voltkun.com/mqtt        ← 平台只发 WSS
+WSS    → 101 Switching Protocols (subprotocol=mqtt)
+CONNECT→ CONNACK rc=0（账号 tkt_{ticketId} / ticketSecret 被接受）
+SUBSCRIBE → SUBACK rc=1
+prepare → status=applied code=OK，返回候选凭证：
+          bindingId        = c7fa4a07-52d8-4546-a47f-9ceeec27246e
+          clientId         = vkbox-c7fa4a07-...-c1
+          username         = gwc_VL20061117001_v1
+          secret           = 32 位
+          gatewayAssetId   = 2027
+          candidateExpiresAtSec ≈ 30 分钟
+```
+
+结论：**协议本身是通的，票据/账号/topic 权限都没问题。** 剩下的问题只有一个：
+设备怎么连上 WSS（或者平台开 8883）。
 
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
@@ -44,14 +66,19 @@
 > （手机热点）复测一次**，才能断定是平台没开还是本地被墙。
 
 **关键矛盾**：现固件用 LuatOS `mqtt.create(host, port, ssl)`，它只做**裸 TCP / TLS**，
-**不支持 WebSocket**。所以：
+**不支持 WebSocket**。而平台签发的 `brokerUrl` 是 `wss://...`（实测两次都是），
+也就是说**按平台给的连接信息，固件现在的 MQTT 库根本连不上**。所以：
 
 - 走 WSS(443) = 要自己实现 WS 客户端 + MQTT 帧，等于重写 MQTT 层 → 不现实；
 - 走 8883 = 平台侧必须修好/开放；
 - 走 stunnel = Air780EP 上跑不了（文档给 PC 网关的兜底方案，不适用）。
 
-→ **第一件事：让平台确认 8883 到底开没开。** 如果只是防火墙/LB 没放行，
-平台侧改配置即可，设备侧就是 `ssl=true` + 端口 8883，成本最小。
+→ **第一件事：确认 8883 到底能不能用。** 两种可能都要问清楚：
+(a) 8883 只是本机网络被封 → 换热点复测，通了设备侧就只是 `ssl=true` + 换端口；
+(b) 8883 本来就没开 → 要么平台开，要么设备侧必须做 WS，成本差一个量级。
+
+另外确认：**8883 上能不能用同一套候选凭证**（`gwc_...` / 32 位 secret）？
+票据只给了 WSS 地址，但账号体系可能是同一个 broker。
 
 ---
 
@@ -186,9 +213,8 @@
    SNI/IP 放行；我们也会换一个网络出口（手机热点）复测，排除本地封端口。
 2. **能否只用 8883（不用 WSS）？** 设备端 MQTT 库只支持裸 TCP/TLS，不支持 WebSocket。
    如果必须 WSS，请给出设备侧可行方案（或确认 8883 修复时间）。
-3. **claim 端点返回 500**：`POST /prod-api/iot/gateway/activation/claim` 对未登记 SN
-   返回 `{"code":500,"msg":"系统繁忙"}`，而不是文档写的 `GATEWAY_NOT_REGISTERED`。
-   我们会在把 SN 登记到平台后再测一次；如果仍是 500，请确认是否需要鉴权头。
+3. ~~claim 端点返回 500~~ **已解决**：SN 备案后 claim 正常返回票据（12-02 实测）。
+   （未备案的 SN 仍回 500「系统繁忙」而不是 `GATEWAY_NOT_REGISTERED`，属于错误码不规范，可选反馈。）
 4. **`node.register` 单节点 property 上限？** 60 个点能否拆成多条（同一 nodeKey 增量注册）？
    一条 60 property 的报文约 12KB，设备内存吃不下。
 5. **sniff 档怎么表达？** `source/owner/acquisition` 的合法取值表是什么？
