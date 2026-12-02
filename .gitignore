@@ -37,3 +37,6 @@ build/
 
 # 根目录 package-lock.json（依赖在 frontend/ 下）
 package-lock.json
+
+# 本地机密（配对凭证/票据/secret），不进仓库
+.local/

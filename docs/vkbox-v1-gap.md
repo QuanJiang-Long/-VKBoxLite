@@ -60,6 +60,36 @@ prepare → status=applied code=OK，返回候选凭证：
 结论：**协议本身是通的，票据/账号/topic 权限都没问题。** 剩下的问题只有一个：
 设备怎么连上 WSS（或者平台开 8883）。
 
+### 1.2 数据面实测（已全部跑通，`tools/pair_probe.js`）
+
+| 操作 | 报文 | 结果 |
+|---|---|---|
+| `activate` | 小 | `status=applied`，`bindingState=active`，`bindingRevision=2` |
+| `config.report` | 345B 回包 | `applied`，`reportedRevision=0`，`desiredVersion=null`（平台无预配） |
+| `node.register`（60 点，完整字段） | **15372B** | `applied`，`nodeKey=nk-1` 状态 `registered`，`platformSn=VL20061117001-1` |
+| `node.register`（60 点，**精简字段**） | **8412B** | `applied`，revision 变化 → **平台接受精简写法** |
+| `telemetry`（60 items） | **4128B** | 无回包；`receipt.query` 显示 `lastTelemetryAt` 更新、`historyState=saved` |
+| `receipt.query` | — | `nodes[].state=registered` |
+
+**重要结论**：
+
+1. **60 个点可以一条报文注册**（15.4KB 完整 / 8.4KB 精简），不需要拆包。
+   精简写法去掉 `valueType/unit/decimals/source/byteOrder/signed/scale/offset`
+   后平台照样收 —— 固件按精简写，省 7KB。
+2. **`prepare` 不能重复**：第二次会回
+   ```json
+   {"status":"rejected","code":"CANDIDATE_EXISTS","payload":{"message":"已有未完成候选绑定, 先激活或取消"}}
+   ```
+   固件**必须把候选凭证落盘并续做 activate**，否则要等候选过期（~30 分钟）才能重来。
+   文档没写"取消"操作，需要问平台有没有 cancel。
+3. 平台回包走 `.../response`，topic 是 `$vkbox/v1/b/{bindingId}/c/{credentialVersion}/...`，
+   `credentialVersion` 会随 renew 变 —— 拼 topic 时必须用**当前**版本号，不能写死。
+
+> 本次测试已把 SN `VL20061117001` 正式绑定到
+> `bindingId=c7fa4a07-52d8-4546-a47f-9ceeec27246e`（`gatewayAssetId=2027`），
+> 凭证存在 `.local/pair_VL20061117001.json`（已 gitignore）。
+> 以后设备要连，要么用这份凭证（带外交付），要么让平台重置绑定后重新配对。
+
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
 > 现象也会是"TCP 能连、TLS 无响应"（透明代理常见行为）。**需要在另一个网络
@@ -157,16 +187,18 @@ prepare → status=applied code=OK，返回候选凭证：
 
 ## 6. 内存预算（这是最硬的约束）
 
-| 动作 | 连续块需求 | 现在余量 | 判定 |
-|---|---|---|---|
-| `node.register`（60 property） | ~12KB 串 + ~12KB 临时 ≈ **25KB** | 17K | ❌ |
-| `telemetry`（60 item） | ~5.5KB 串 + ~6KB 临时 ≈ **12KB** | 17K | ⚠️ 勉强，且每 5s 一次 |
-| TLS 握手（`ssl=true`） | 未知，估 +10~20KB 峰值 | 17K | ❌ 待实测 |
-| HTTPS claim | http 库常驻 + TLS | 17K | ❌ |
+| 动作 | 实测报文 | 连续块需求（估） | 现在余量 | 判定 |
+|---|---|---|---|---|
+| `node.register`（60 点，精简） | **8412B** | 8.4KB 串 + ~8KB 临时 ≈ **16KB** | 17K | ⚠️ 卡在临界 |
+| `node.register`（60 点，完整） | **15372B** | ~15KB + ~15KB ≈ **30KB** | 17K | ❌ |
+| `telemetry`（60 item） | **4128B** | 4.1KB + ~4KB ≈ **8KB** | 17K | ✅ 可行（每 5s 一次，要控碎片） |
+| TLS 握手（`ssl=true`） | — | 未知，估 +10~20KB 峰值 | 17K | ❌ 待实测 |
+| WSS 客户端 | — | Lua 自实现，常驻 + 每帧缓冲 | 17K | ❌ 不现实 |
 
 对比现有 R:VAL（60 行，~11-12KB 临时）已经只剩 3-5K 余量 —— 新协议每一步都比它大。
 
-**结论：瘦身必须排在协议改造之前。** 目标余量 ≥ 35K（manual+60+MQTT）。
+**结论：瘦身必须排在协议改造之前。** 目标余量 ≥ 35K（manual+60+MQTT），
+这样 8.4KB 的 node.register 才有 2 倍以上安全系数。
 
 ---
 
@@ -215,8 +247,10 @@ prepare → status=applied code=OK，返回候选凭证：
    如果必须 WSS，请给出设备侧可行方案（或确认 8883 修复时间）。
 3. ~~claim 端点返回 500~~ **已解决**：SN 备案后 claim 正常返回票据（12-02 实测）。
    （未备案的 SN 仍回 500「系统繁忙」而不是 `GATEWAY_NOT_REGISTERED`，属于错误码不规范，可选反馈。）
-4. **`node.register` 单节点 property 上限？** 60 个点能否拆成多条（同一 nodeKey 增量注册）？
-   一条 60 property 的报文约 12KB，设备内存吃不下。
+4. ~~`node.register` 单节点 property 上限~~ **已测**：60 个 property 一条报文可以
+   （完整 15.4KB / 精简 8.4KB 都被接受）。改成问：
+   **`prepare` 返回 `CANDIDATE_EXISTS` 后，有没有"取消候选"的 operation？**
+   设备断电重启后如果丢了候选凭证，现在只能等 ~30 分钟自然过期。
 5. **sniff 档怎么表达？** `source/owner/acquisition` 的合法取值表是什么？
 6. **老协议还支持吗？** 现网已部署设备用的是 `/sys/thing/gw/...` + hello。
    `$vkbox/v1` 是只对新设备，还是所有设备都要迁？`topic_format='v3'` 和 `unified` 什么关系？
