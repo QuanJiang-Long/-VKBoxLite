@@ -147,6 +147,38 @@ prepare → status=applied code=OK，返回候选凭证：
    `config.apply` / `config.report` 回包**每 30 秒重投一次**，重投了十几遍。
    固件侧同样必须回 PUBACK，否则会一直收到同一条命令。
 
+### 1.5 为什么 `deviceTSL` 是空的（平台后台实测）
+
+用测试账号登进 `dz.voltkun.com` 查后台接口，结论很清楚：
+
+| 查询 | 结果 |
+|---|---|
+| `GET /devcom/gateway/2027` | `connectionMode="unified"`、`productId=10`、`deviceId=102414` |
+| `GET /devcom/gateway-config/2027` | `configId=14`、`deviceTslList=[]`、`collInterfaces[0].deviceNodes=[]` |
+| `GET /iot/model/list?productId=185` | **60 条** A1..A60，`slave=1`、`address=0..59`、`FC3`、`uint16`，`createBy="vkbox-pairing"` |
+| `GET /devcom/config-sync/nodes?productId=185` | `platformOwned=0, gatewayOwned=0, unowned=60, owner=null` |
+| `GET /modbus/profiles/product/185` | `mode="legacy"`, `profiles=[]`, `runtimeEnabled=false` |
+
+也就是说：
+
+1. **60 个点确实在平台上**（产品 185 的产品模型里），是 `node.register` 自动建的；
+2. 但平台把它们标成 **`unowned`（未归属）**，网关配置（configId 14）里
+   `deviceTslList` 和 `deviceNodes` 都是空的；
+3. 所以「发布配置」生成的快照自然没有点表。
+
+平台为此有一套「点位配置双向同步」接口：
+
+| 接口 | 作用 |
+|---|---|
+| `POST /devcom/config-sync/nodes/{nodeKey}/takeover` | **平台接管节点采集面**（点位变成平台所有 → 才会下发） |
+| `POST /devcom/config-sync/nodes/{nodeKey}/release` | 释放节点采集面给网关（改回网关所有） |
+| `POST /devcom/config-sync/gateways/{gatewayId}/reconcile` | 立即对账 |
+| `POST /devcom/gateway-config/{configId}/publish` | 下发配置到网关 |
+
+→ **缺的一步就是「接管」**：平台侧要先对 `nk-1` 点一次「平台接管」，
+点位才会进 `deviceTslList`，再「发布配置」才会带 `deviceTSL` 下来。
+测试账号没有这个权限（`403 没有权限，请联系管理员授权`），需要管理员账号操作。
+
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
 > 现象也会是"TCP 能连、TLS 无响应"（透明代理常见行为）。**需要在另一个网络
