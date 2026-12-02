@@ -176,8 +176,71 @@ prepare → status=applied code=OK，返回候选凭证：
 | `POST /devcom/gateway-config/{configId}/publish` | 下发配置到网关 |
 
 → **缺的一步就是「接管」**：平台侧要先对 `nk-1` 点一次「平台接管」，
-点位才会进 `deviceTslList`，再「发布配置」才会带 `deviceTSL` 下来。
-测试账号没有这个权限（`403 没有权限，请联系管理员授权`），需要管理员账号操作。
+点位才会进平台配置，再下发才会带点表。
+
+### 1.6 已打通：takeover → 11037B `config.apply`（60 点全在）
+
+管理员给测试账号开权限后**必须重新登录**才刷新（RuoYi 权限缓存在会话里），
+重新登录后 `POST /devcom/config-sync/nodes/nk-1/takeover` 传 `{"productId":185}`：
+
+```json
+{"code":200,"data":{"nodeKey":"nk-1","takenOver":60,"generation":1,
+ "identifiers":["A1",..."A60"],
+ "publish":{"sent":true,"code":"OK",
+   "message":"已按合同 config.apply 命令发布 (快照内嵌, 非 URL)",
+   "requestId":"230d38b1305d4f358bf7dc474914d2a1"}}}
+```
+
+**接管会自动触发一次下发**，不用再点「发送配置到网关」。设备侧立刻收到
+`11037B` 的 `config.apply`，原文存 `docs/samples/config-apply-node60.json`：
+
+```json
+{"operation":"config.apply",
+ "payload":{"targetVersion":1,"baseRevision":12,
+  "scope":["node:VL20061117001-1"],
+  "configSnapshot":{
+    "targeted":true,
+    "tsl":{"name":"ts_point_VL20061117001-1","properties":[
+      {"id":"A1","name":"A1","dataType":"integer","isReadonly":true,"unit":"","decimals":0,
+       "modbus":{"slave":1,"address":0,"quantity":1,"functionCode":3,"dataType":"ushort"}},
+      ... 共 60 条 ...
+    ]},
+    "commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,
+      "param":{"name":"/dev/ttyS1","portName":"/dev/ttyS1","baudRate":9600,
+               "dataBits":8,"stopBits":1,"parity":"N"}}],
+    "devices":[{"name":"VL20061117001-1","protocol":"modbus",
+      "comm":"rtu__dev_ttyS1","addr":"1","tslName":"ts_point_VL20061117001-1"}]
+  },
+  "deleteResourceIds":[],"takeover":true}}
+```
+
+回 `result`（`status=applied, appliedVersion=1, actualRevision=12`）后，
+平台 `publish-status` 变成 `网关已应用 (actualRevision=12)`。
+
+### 1.7 关键：`config.apply` 有**两种形状**，固件必须都认
+
+| | 网关级（物模型未配置时） | 节点级（takeover 后，实际下发） |
+|---|---|---|
+| 触发 | 「发送配置到网关」 | `config-sync/.../takeover` |
+| 标记 | 无 `targeted` | `configSnapshot.targeted=true` |
+| 串口字段 | `interfaceName/interfaceType/enabled` | `name/type/enable` |
+| 串口参数 | `param.serialPort` / `parity:"none"` | `param.portName` / `parity:"N"` |
+| 点表 | `deviceTSL[]`（空） | `tsl.properties[]`（60 条） |
+| 设备 | 无 `devices` | `devices[]`（含 `comm/addr/tslName`） |
+| 与官方指南 | **不一致** | **完全一致** |
+
+→ 固件按**节点级**这条写解析（和指南一致），同时兼容网关级的字段别名，
+否则平台哪天改成网关级下发就又解析不了。
+
+### 1.8 平台侧还有两个尾巴
+
+1. **网关级「物模型」仍是空的**：`/devcom/gateway/config/2027` 页面里
+   `①通信接口 已配置`、`②采集接口 已配置`、**`③物模型 未配置`**、`④上报服务 未配置`。
+   takeover 只写了**节点级**点表，没写网关级 `deviceTslList`。
+2. **`config-sync` 仍是 `pending_remote` / `lastAckedGeneration=0`**：我们回的
+   `result` 里只有 `appliedVersion/actualRevision`（和指南一致），没有
+   `generation`，所以平台的对账状态没闭合。需要问平台：代次回执到底走
+   `result.payload.generation` 还是 `config.report` 里带？
 
 > ⚠️ **测试口径**：以上全部是**开发机（Windows）直连**，不经过 Air780EP、不经过 4G。
 > 所以 8883 的结果只代表"这台电脑的网络出口"。如果是本地网络/运营商封 8883，
