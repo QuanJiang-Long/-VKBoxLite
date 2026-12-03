@@ -69,7 +69,19 @@ New-Item -ItemType Directory -Path $Dst -Force | Out-Null
 $excludeList = @()
 if ($Profile -eq 'prod') { $excludeList += @('bus\mon.lua', 'lbsLoc2.lua') }
 $excludeList += $Exclude
+$excludeList = @($excludeList | Select-Object -Unique)
 $excludedFiles = New-Object System.Collections.ArrayList
+$stubFiles = New-Object System.Collections.ArrayList
+
+# ---- 占位模块 ----
+# 被排除的文件如果还被源码【静态 require】(pcall(require,"bus/mon") 这种字面量),
+# LuaTools 的「合并」会直接报 "缺少 mon.lua 请添加" —— 它不管你是不是 pcall。
+# 所以排除哪个文件, 就在快照里放一个同名空壳: 合并过得去, 运行时能力一律"不可用"。
+# 空壳只在被 require 时才加载, 平时不占堆。
+$STUBMAP = @{
+    'bus\mon.lua' = 'bus_mon.lua'
+    'lbsLoc2.lua' = 'lbsLoc2.lua'
+}
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
@@ -157,6 +169,20 @@ Get-ChildItem $Src -Recurse -Filter *.lua | ForEach-Object {
     # 上一版按 raw 报"余量 10475 字节", 工具却报 257kb 烧不进去 —— 取整浪费 10KB。
     $alignTotal += [math]::Ceiling($dstLen / 1kb) * 1kb
 }
+
+# ---- 给被排除、但源码里静态 require 的文件放空壳 ----
+foreach ($rel in $excludeList) {
+    if (-not $STUBMAP.ContainsKey($rel)) { continue }
+    $stubSrc = Join-Path $PSScriptRoot ('stubs\' + $STUBMAP[$rel])
+    if (-not (Test-Path $stubSrc)) { continue }
+    $outFile = Join-Path $Dst $rel
+    New-Item -ItemType Directory -Path (Split-Path $outFile) -Force | Out-Null
+    Copy-Item $stubSrc $outFile -Force
+    $len = (Get-Item $outFile).Length
+    $dstTotal += $len
+    $alignTotal += [math]::Ceiling($len / 1kb) * 1kb
+    [void]$stubFiles.Add(('{0} ({1} B)' -f $rel, $len))
+}
 # 那 1 个块是工具自己多算的(两版快照都对号: 249K+1K 过 / 256K+1K 挂)
 $toolTotal = $alignTotal + 1kb
 
@@ -167,6 +193,10 @@ Write-Host ("profile       : {0}" -f $Profile)
 if ($excludedFiles.Count -gt 0) {
     Write-Host "excluded      :"
     foreach ($x in $excludedFiles) { Write-Host ("                - {0}" -f $x) }
+}
+if ($stubFiles.Count -gt 0) {
+    Write-Host "stub (占位)   :"
+    foreach ($x in $stubFiles) { Write-Host ("                + {0}" -f $x) }
 }
 Write-Host ("script area   :      262144 bytes (256 KB) max")
 if ($toolTotal -gt 262144) {
@@ -190,6 +220,7 @@ $srcBytes = (Get-ChildItem $Src -Recurse -Filter *.lua | Measure-Object -Propert
   "生成时间 : " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
   "profile  : $Profile"
   "排除     : " + $(if ($excludedFiles.Count -gt 0) { $excludedFiles -join '; ' } else { '(无)' })
+  "占位     : " + $(if ($stubFiles.Count -gt 0) { $stubFiles -join '; ' } else { '(无)' })
   "git HEAD : $head"
   "源码大小 : $srcBytes 字节"
   "瘦身版   : $dstTotal 字节 (raw 相加, 【不是】工具的计数)"
