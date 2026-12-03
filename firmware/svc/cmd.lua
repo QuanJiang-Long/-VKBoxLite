@@ -2063,4 +2063,9 @@ end
 
 _G.vcom_handle = function(line) return M.handle(line) end
 
+-- $vkbox/v1 的 config.apply 也走这一条（2026-12）：
+--   平台下发的点表和前端 W:CFG 落的是同一个槽、同一套校验/分片/重启逻辑，
+--   不允许另写一份。调用方（iot 的 on_apply 钩子）负责切档和腾内存。
+M.commit_config = commit_config
+
 return M

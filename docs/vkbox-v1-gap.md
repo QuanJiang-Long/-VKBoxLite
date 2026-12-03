@@ -434,7 +434,8 @@ LuaTools 的计数口径 = **每个文件向上取整到 1KB + 1KB**（`tools/pr
 |---|---|---|---|---|
 | `-Profile dev`（默认） | `build/lua_burn` | 无 | 245K | 11K |
 | `-Profile prod` | `build/lua_burn_prod` | `bus/mon.lua`(24K)、`lbsLoc2.lua`(4K) | 217K | 39K |
-| prod + `iot/vkbox.lua` | 同上 | 同上 | **229K** | **27K** |
+| prod + `iot/vkbox.lua` | 同上 | 同上 | 229K | 27K |
+| prod + `vkbox.lua` + `vkbox_link.lua` | 同上 | 同上 | **241K** | **15K** |
 
 排除只作用于**烧录快照**，仓库文件一个不删；要嗅探就烧 dev 快照。
 
@@ -469,3 +470,51 @@ LuatOS 在 require 时把字节码装进 Lua 堆，所以脚本区省 25K ≈ �
 `docs/samples/config-apply-node60.json`（11042B）断言：60 行、地址 0..59、
 uint16、串口 9600/8/1/N、设备 addr=1、targetVersion=1/baseRevision=12/takeover=true，
 以及两种形状兼容。全仓 Lua 用例 **32/32 PASS**。
+
+### 11.2 已完成：`firmware/iot/vkbox_link.lua`（接入层）
+
+| 能力 | 接口 | 说明 |
+|---|---|---|
+| 绑定凭据 | `set_binding/load_binding/clear_binding` | fskv 键 `vb_bind`，k=v 文本不是 JSON；密码里的 `=` 原样保留 |
+| 会话 | `start/stop/kick` | `cleanSession=false`，只订 `.../command` 一个 topic |
+| 下行分发 | `on_frame(topic, payload)` | 返回 `(out_topic, out_payload, action)`；action = apply/dup/report/invalid/topic |
+| 回执 | `result` | appliedVersion=targetVersion，actualRevision=落盘后版本 |
+| 幂等 | `last_apply_id` | QoS1 重投同一个 requestId 不再落第二遍盘 |
+| 上行 | `publish_telemetry` / `publish_node_register` | QoS1 |
+| 状态 | `status()` | paired/connected/subscribed/rx/tx/applied/failed/last_err |
+
+内存策略（跟 `W:CBEGIN` 保存大配置同一条思路）：
+`config.apply` 到达 → 先 **销毁 MQTT client**（实测 `mqtt.create` 常驻 ~20.5KB）→ GC →
+再调注入的 `on_apply` 落盘 → 回执塞 `pending_result`，**回连后第一件事补发**。
+平台看到的是掉线 1~3 秒；重投由 `last_apply_id` 挡住。
+
+落地钩子（下一步接进 iot.lua）：
+```lua
+link.on_apply = function(parsed)   -- 由 iot.lua 注入
+    -- 1) ctrl 切 platform 档（写 ds_pull 槽）
+    -- 2) poll.stop() + 两轮 GC 腾内存
+    -- 3) cmd.commit_config(vkbox.to_poll(parsed, 当前配置))   ← 已导出
+    -- 4) 返回 true, nil, 新 revision
+end
+```
+
+`tests/lua/test_vkbox_link.lua` 覆盖：凭据往返、真报文 apply、幂等、失败回执、
+config.get、telemetry/node.register 的 topic+QoS。全仓 Lua 用例 **33/33 PASS**。
+
+### 11.3 下一步：换掉 iot.lua 的老协议（脚本区最大的一块）
+
+外部对 iot 的调用面（改完必须保持）：
+`init / start / status / kick / hold / report_now / apply_cfg / pull_start /
+pull_status / pulling / hello / reply_config / set_manual`（main / ctrl / cmd 三处）。
+
+| 老接口 | 新语义 |
+|---|---|
+| `hello()` | 发 `node.register` + `config.report` |
+| `pull_start()` | 请求一次 `config.report`（平台自行决定是否下发 apply） |
+| `report_now()` | 立即上发一轮 telemetry |
+| `apply_cfg()` / `set_manual()` | 兼容壳，直接返回 true |
+| `hold(on)` | 暂停/恢复上行（大保存窗口用） |
+
+预计 iot.lua 57K → 25K 上下，脚本区再省 ~30K，堆同量。
+老协议模块 `iot/topo.lua`、`iot/pubsched.lua`、`iot/pullcfg.lua`、
+`util/mqtt_util.lua` 随之退役（省 ~14K 脚本 + ~11K 堆）。

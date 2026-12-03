@@ -1,0 +1,505 @@
+--[[
+iot/vkbox_link.lua —— $vkbox/v1 接入层（MQTT 会话 + 协议动作）
+
+跟 iot/vkbox.lua 的分工：
+  vkbox.lua       纯编解码，不碰网络、不碰 flash，PC 上可直接单测；
+  vkbox_link.lua  会话/重连/下行分发/回执投递，把"要发什么"交给 vkbox 拼。
+
+配对（claim/prepare/activate）不在这里：那是 HTTPS，PC 工具做更合适。
+设备只认一份【已写进 fskv 的绑定凭据】，由 W:BIND 下发（见 svc/cmd.lua）。
+凭据存 k=v 文本而不是 JSON —— 少一次 json.decode，也多一层可读性。
+
+config.apply 的内存策略（跟 W:CBEGIN 保存大配置同一条思路）：
+  1. 下行帧先入 S.frame，任务里再处理（不在库回调里做落盘）；
+  2. 认出是 config.apply → **先销毁 MQTT client**（实测 mqtt.create 常驻 ~20.5KB）
+     → GC → 再调注入的 on_apply 落盘；
+  3. 回执不进队列丢内存，塞进 S.pending_result，**回连后第一件事补发**。
+  为什么敢断连：保存窗口本来就要重启轮询，平台看到的是"掉线 1~3 秒"，
+  比"保存到一半 OOM 重启"好得多；QoS1 重复投递用 last_apply_id 幂等挡掉。
+
+注入点（iot.lua 启动时接）：
+  M.on_apply(parsed) -> ok, err, revision
+     实现方负责：切 platform 档、腾内存、落盘、重启轮询。
+]]
+
+local util = require "util"
+local vkbox = require "iot/vkbox"
+
+local log = util.log()
+local M = {}
+
+-- 依赖（单测可注入；设备上走 util.try）
+local D = {}
+function M._set_deps(t)
+    for k, v in pairs(t or {}) do D[k] = v end
+end
+local function dep(k, name)
+    local v = D[k]
+    if v ~= nil then return v end
+    return util.try(name)
+end
+local function now()
+    local f = D.now
+    if f then return f() end
+    return os.time()
+end
+
+local S = {
+    want = false, task = nil, cli = nil,
+    connected = false, subscribed = false,
+    backoff = 1, tries = 0,
+    bind = nil,
+    last_err = nil,
+    rx = 0, tx = 0, applied = 0, failed = 0,
+    last_apply_id = nil, last_apply_res = nil,
+    pending_result = nil,   -- {topic, payload} 回连后补发
+    frame = nil,            -- {topic, payload} 下行暂存
+    need_report = false,
+}
+M.S = S
+
+-- ============================================================
+-- 1. 绑定凭据存储（fskv k=v 文本）
+-- ============================================================
+
+local K_BIND = "vb_bind"
+local ORDER = {
+    "host", "port", "ssl", "clientId", "username", "password",
+    "bindingId", "nodeKey", "credVer", "nodeSn", "revision", "appliedVersion",
+}
+local NUMK = { port = true, credVer = true, appliedVersion = true }
+local BOOLK = { ssl = true }
+
+local function kv()
+    local f = D.fskv
+    if f ~= nil then return f end
+    return util.try("fskv")
+end
+
+function M.save_binding(t)
+    if type(t) ~= "table" then return false, "not table" end
+    local out = {}
+    for _, k in ipairs(ORDER) do
+        local v = t[k]
+        if v ~= nil and v ~= "" then
+            if BOOLK[k] then v = (v == true or v == "1" or v == "true") and "1" or "0" end
+            out[#out + 1] = k .. "=" .. tostring(v)
+        end
+    end
+    local s = table.concat(out, "\n")
+    if #s > 1800 then return false, "binding too large" end
+    local f = kv()
+    if not f then return false, "no fskv" end
+    local ok, ret = pcall(f.set, K_BIND, s)
+    if not ok or ret == false then
+        log.warn("vkbox", "fskv.set binding failed:", tostring(ret))
+        return false, "fskv.set failed"
+    end
+    if f.save then pcall(f.save) end
+    S.bind = t
+    return true
+end
+
+function M.load_binding(force)
+    if S.bind and not force then return S.bind end
+    local f = kv()
+    if not f then return nil end
+    local ok, s = pcall(f.get, K_BIND)
+    if not ok or type(s) ~= "string" or s == "" then return nil end
+    local t = {}
+    for k, v in s:gmatch("([%w_]+)=([^\r\n]*)") do
+        if BOOLK[k] then
+            t[k] = (v == "1" or v == "true")
+        elseif NUMK[k] then
+            t[k] = tonumber(v)
+        else
+            t[k] = v
+        end
+    end
+    if not t.bindingId or t.bindingId == "" then return nil end
+    S.bind = t
+    return t
+end
+
+function M.clear_binding()
+    local f = kv()
+    if f then
+        pcall(f.set, K_BIND, "")
+        if f.save then pcall(f.save) end
+    end
+    S.bind = nil
+    return true
+end
+
+-- W:BIND 用：从工具下发的一份凭据。缺关键字段一律拒，别把半份写进 flash
+function M.set_binding(t)
+    if type(t) ~= "table" then return false, "not table" end
+    for _, k in ipairs({ "host", "port", "clientId", "bindingId", "nodeKey" }) do
+        if t[k] == nil or t[k] == "" then return false, "missing " .. k end
+    end
+    t.port = tonumber(t.port)
+    if not t.port or t.port < 1 or t.port > 65535 then return false, "bad port" end
+    t.credVer = tonumber(t.credVer) or 1
+    t.ssl = (t.ssl == true or t.ssl == 1 or t.ssl == "1" or t.ssl == "true")
+    local ok, err = M.save_binding(t)
+    if not ok then return false, err end
+    M.kick()   -- 换绑必须重建连接
+    return true
+end
+
+function M.status()
+    local b = M.load_binding() or {}
+    return {
+        paired = (b.bindingId ~= nil),
+        bindingId = b.bindingId, clientId = b.clientId,
+        nodeKey = b.nodeKey, nodeSn = b.nodeSn,
+        host = b.host, port = b.port, ssl = b.ssl,
+        revision = tonumber(b.revision) or 0,
+        appliedVersion = tonumber(b.appliedVersion) or 0,
+        connected = S.connected, subscribed = S.subscribed,
+        tries = S.tries, last_err = S.last_err,
+        rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
+    }
+end
+
+-- ============================================================
+-- 2. topic / 下行处理
+-- ============================================================
+
+local function topics(b)
+    local ver = b.credVer or 1
+    return {
+        cmd = vkbox.topic(b.bindingId, ver, "command"),
+        result = vkbox.topic(b.bindingId, ver, "result"),
+        tele = vkbox.topic(b.bindingId, ver, "telemetry", b.nodeKey),
+        request = vkbox.topic(b.bindingId, ver, "request"),
+    }
+end
+M.topics = topics
+
+-- 应用一份 config.apply。on_apply 由 iot.lua 注入（落盘 + 重启轮询）
+function M.apply(b, parsed, reqId)
+    local ok, err, rev
+    local h = S.on_apply
+    if h then
+        local pok, a1, a2, a3 = pcall(h, parsed)
+        if pok then
+            ok, err, rev = a1, a2, a3
+        else
+            ok, err = false, tostring(a1)
+        end
+    else
+        ok, err = false, "no apply handler"
+    end
+
+    local ctx = {
+        requestId = reqId or "",
+        bindingId = b.bindingId,
+        credentialVersion = b.credVer or 1,
+    }
+    local res
+    if ok then
+        S.applied = S.applied + 1
+        rev = tonumber(rev) or 0
+        res = vkbox.result(ctx, {
+            status = "applied", code = "OK",
+            appliedVersion = parsed.targetVersion,
+            actualRevision = rev,
+        })
+        b.appliedVersion = parsed.targetVersion
+        b.revision = rev
+        pcall(M.save_binding, b)
+    else
+        S.failed = S.failed + 1
+        res = vkbox.result(ctx, {
+            status = "failed", code = "APPLY_FAILED",
+            appliedVersion = tonumber(b.appliedVersion) or 0,
+            actualRevision = tonumber(b.revision) or 0,
+            detail = tostring(err),
+        })
+        log.warn("vkbox", "config.apply failed:", tostring(err))
+    end
+    S.last_apply_id = reqId
+    S.last_apply_res = res
+    return res
+end
+
+-- 处理一条下行帧。返回 (out_topic, out_payload, action)；不用回时返回 nil
+function M.on_frame(topic, payload)
+    if type(topic) ~= "string" or type(payload) ~= "string" or payload == "" then
+        return nil, nil, "bad"
+    end
+    local b = M.load_binding()
+    if not b or not b.bindingId then return nil, nil, "unbound" end
+    local t = topics(b)
+
+    -- 只认 command 面：可能是 .../command 或 .../command/<nodeKey>
+    if topic ~= t.cmd and topic:sub(1, #t.cmd + 1) ~= t.cmd .. "/" then
+        return nil, nil, "topic"
+    end
+    S.rx = S.rx + 1
+
+    local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
+    local reqId = payload:match('"requestId"%s*:%s*"([^"]*)"')
+
+    if op == "config.apply" then
+        -- QoS1 重投：同一个 requestId 不再落第二遍盘，直接回上次结果
+        if reqId and reqId == S.last_apply_id and S.last_apply_res then
+            return t.result, S.last_apply_res, "dup"
+        end
+        local parsed, perr = vkbox.parse_config_apply(payload)
+        if not parsed then
+            S.failed = S.failed + 1
+            return t.result, vkbox.result({
+                requestId = reqId or "", bindingId = b.bindingId,
+                credentialVersion = b.credVer or 1,
+            }, {
+                status = "failed", code = "INVALID_CONFIG",
+                appliedVersion = tonumber(b.appliedVersion) or 0,
+                actualRevision = tonumber(b.revision) or 0,
+                detail = tostring(perr),
+            }), "invalid"
+        end
+        return t.result, M.apply(b, parsed, reqId), "apply"
+    end
+
+    if op == "config.get" then
+        S.need_report = true
+        return t.request, M.report_frame(b), "report"
+    end
+
+    return nil, nil, "ignore"
+end
+
+function M.report_frame(b)
+    return vkbox.envelope("config.report", {
+        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+    }, vkbox.payload_config_report({
+        reportedRevision = tonumber(b.revision) or 0,
+        appliedVersion = tonumber(b.appliedVersion) or 0,
+    }))
+end
+
+-- ============================================================
+-- 3. MQTT 会话
+-- ============================================================
+
+local function destroy()
+    if S.cli then
+        pcall(function() S.cli:autoreconn(false) end)
+        pcall(function() S.cli:disconnect() end)
+        pcall(function() S.cli:close() end)
+        S.cli = nil
+    end
+    S.connected, S.subscribed = false, false
+    collectgarbage("collect")
+end
+M._destroy = destroy
+
+local function on_event(cli, event, data, payload)
+    if event == "conack" then
+        S.connected = true
+        S.tries = 0
+        S.backoff = 1
+        S.last_err = nil
+        local b = M.load_binding()
+        if b then
+            local t = topics(b)
+            local ok, err = pcall(function() cli:subscribe(t.cmd, 1) end)
+            S.subscribed = ok and true or false
+            if not ok then log.warn("vkbox", "subscribe fail:", tostring(err)) end
+        end
+        local sys = dep("sys", "sys")
+        if sys and sys.publish then pcall(sys.publish, "vkbox_up") end
+    elseif event == "recv" then
+        S.frame = { topic = data, payload = payload }
+        local sys = dep("sys", "sys")
+        if sys and sys.publish then pcall(sys.publish, "vkbox_rx") end
+    elseif event == "disconnect" or event == "error" then
+        S.connected, S.subscribed = false, false
+        S.last_err = tostring(data)
+        -- 给会话循环一个明确的失败判据（跟旧 iot 一样：这里不 close，
+        -- 由循环统一 destroy，避免在库回调里拆自己的 socket）
+    end
+end
+
+local function open_session(b)
+    local mqtt = dep("mqtt", "mqtt")
+    if not mqtt or type(mqtt.create) ~= "function" then
+        return false, "mqtt 库不可用"
+    end
+    collectgarbage("collect")
+    local ok, cli = pcall(mqtt.create, nil, b.host, b.port, b.ssl and true or false)
+    if not ok or not cli then return false, "mqtt.create 失败: " .. tostring(cli) end
+    S.cli = cli
+    S.connected, S.subscribed = false, false
+    -- cleanSession=false：掉线重连期间平台的重投还能收到
+    pcall(function() cli:auth(b.clientId, b.username, b.password, false) end)
+    pcall(function() cli:keepalive(60) end)
+    pcall(function() cli:autoreconn(false) end)
+    if not pcall(cli.on, cli, on_event) then
+        destroy()
+        return false, "cli.on 失败"
+    end
+    if not pcall(cli.connect, cli) then
+        destroy()
+        return false, "connect 失败"
+    end
+    return true
+end
+
+local function publish(cli, topic, payload)
+    if not cli or not topic or not payload then return false end
+    local ok = pcall(function() cli:publish(topic, payload, 1) end)
+    if ok then S.tx = S.tx + 1 end
+    return ok
+end
+
+local function run_once(b)
+    local sys = dep("sys", "sys")
+    local t = topics(b)
+    if not open_session(b) then return false end
+    -- 等 CONNACK，20s
+    local waited = 0
+    while waited < 20000 do
+        if S.connected then break end
+        if not S.cli then return false end
+        if sys then sys.wait(100) end
+        waited = waited + 100
+    end
+    if not S.connected then
+        S.last_err = S.last_err or "conack timeout"
+        return false
+    end
+
+    -- 回连后先补 config.apply 的欠账，再报配置，然后进循环
+    if S.pending_result then
+        publish(S.cli, S.pending_result[1], S.pending_result[2])
+        S.pending_result = nil
+    end
+    publish(S.cli, t.request, M.report_frame(b))
+    S.need_report = false
+
+    while S.want and S.connected do
+        local f = S.frame
+        if f then
+            S.frame = nil
+            local is_apply = f.payload:find('"config.apply"', 1, true) ~= nil
+            if is_apply then
+                -- 落盘前先腾 20KB：MQTT client 是此刻最大的一块常驻
+                destroy()
+                collectgarbage("collect")
+            end
+            local ot, op = M.on_frame(f.topic, f.payload)
+            if ot and op then
+                if is_apply then
+                    S.pending_result = { ot, op }   -- 回连后补发
+                    return true
+                end
+                publish(S.cli, ot, op)
+            elseif is_apply then
+                -- 帧没被受理（比如没绑定）：照样要回连
+                return true
+            end
+        elseif S.need_report and S.cli then
+            publish(S.cli, t.request, M.report_frame(b))
+            S.need_report = false
+        end
+        if sys then sys.wait(100) end
+    end
+    return true
+end
+
+function M._run()
+    local sys = dep("sys", "sys")
+    while S.want do
+        local b = M.load_binding()
+        if not b or not b.bindingId then
+            if sys then sys.wait(5000) end
+        else
+            local ok = run_once(b)
+            destroy()
+            if not S.want then break end
+            if ok then
+                S.backoff = 1
+                if sys then sys.wait(1000) end
+            else
+                S.tries = S.tries + 1
+                local w = S.backoff
+                S.backoff = math.min(S.backoff * 2, 300)
+                log.warn("vkbox", "reconnect in", w, "s:", tostring(S.last_err))
+                if sys then sys.wait(w * 1000) end
+            end
+        end
+    end
+    S.task = nil
+end
+
+function M.start()
+    if S.want then return true end
+    local sys = dep("sys", "sys")
+    if not sys or type(sys.taskInit) ~= "function" then
+        return false, "sys 库不可用"
+    end
+    S.want = true
+    S.backoff = 1
+    S.task = sys.taskInit(M._run)
+    return true
+end
+
+function M.stop()
+    S.want = false
+    destroy()
+end
+
+function M.is_running() return S.want end
+function M.is_connected() return S.connected == true end
+
+-- 本地配置变了：下一轮发 config.report（+ 可选 node.register 由调用方自己发）
+function M.request_report() S.need_report = true end
+
+function M.kick()
+    S.backoff = 1
+    destroy()
+    local sys = dep("sys", "sys")
+    if sys and sys.publish then pcall(sys.publish, "vkbox_rx") end
+end
+
+-- ============================================================
+-- 4. 上行
+-- ============================================================
+
+function M.publish_raw(topic, payload)
+    if not S.cli or not S.connected then return false, "not connected" end
+    return publish(S.cli, topic, payload)
+end
+
+function M.publish_telemetry(items, nodeKey)
+    local b = M.load_binding()
+    if not b or not b.bindingId then return false, "unbound" end
+    local t = topics(b)
+    local json = vkbox.telemetry({
+        bindingId = b.bindingId, now = now(),
+    }, nodeKey or b.nodeKey, items)
+    return M.publish_raw(t.tele, json)
+end
+
+function M.publish_node_register(rows, revision)
+    local b = M.load_binding()
+    if not b or not b.bindingId then return false, "unbound" end
+    local t = topics(b)
+    local payload = vkbox.payload_node_register({
+        nodeKey = b.nodeKey,
+        deviceName = b.nodeSn or b.nodeKey,
+        commName = "rtu1",
+        slaveAddr = tonumber(b.slave) or 1,
+        rows = rows,
+        revision = revision or b.revision or "",
+    })
+    local topic = vkbox.topic(b.bindingId, b.credVer or 1, "request")
+    return M.publish_raw(topic, vkbox.envelope("node.register", {
+        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+    }, payload))
+end
+
+return M

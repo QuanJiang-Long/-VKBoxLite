@@ -1,0 +1,162 @@
+--[[
+test_vkbox_link.lua —— $vkbox/v1 接入层单测（不连网、不碰真 flash）
+
+验什么:
+  1. 绑定凭据: k=v 落盘/回读一致，密码里的 = 和数字形态不被吃掉；
+  2. 下行分发: 真报文 config.apply → 回 result（applied / actualRevision）；
+  3. 幂等: 同一 requestId 重投不重复落盘；
+  4. 失败面: on_apply 拒绝 → status=failed，code=APPLY_FAILED；
+  5. config.get → request 面的 config.report；
+  6. telemetry 拼串与 publish 调用参数。
+
+跑法(仓库根):  tools\run_lua_tests.bat test_vkbox_link.lua
+]]
+
+local fails = 0
+local function eq(a, b, what)
+    if a ~= b then
+        print(string.format("FAIL: %s (期望 %s, 实际 %s)", what, tostring(b), tostring(a)))
+        fails = fails + 1
+    end
+end
+local function ok(c, what)
+    if not c then
+        print("FAIL: " .. what)
+        fails = fails + 1
+    end
+end
+
+-- ---------- 假 fskv / 时钟 ----------
+local store = {}
+local fake_fskv = {
+    get = function(k) return store[k] end,
+    set = function(k, v) store[k] = v; return true end,
+    save = function() return true end,
+}
+local T = 1793600000
+
+local link = require "iot/vkbox_link"
+link._set_deps({ fskv = fake_fskv, now = function() return T end })
+
+-- ---------- 1. 绑定凭据 ----------
+local b = {
+    host = "dz.voltkun.com", port = 8883, ssl = true,
+    clientId = "gw_2027_x", username = "u-1",
+    password = "ab=c12==",       -- 密码里带 =
+    bindingId = "c7fa4a07-52d8-4546-a47f-9ceeec27246e",
+    nodeKey = "nk-1", credVer = 2, nodeSn = "VL20061117001-1",
+    revision = 12, appliedVersion = 11,
+}
+ok(link.set_binding(b), "set_binding 应成功")
+local got = link.load_binding(true)
+eq(got.password, "ab=c12==", "密码里的 = 要原样保留")
+eq(got.ssl, true, "ssl 布尔回读")
+eq(got.port, 8883, "port 数字回读")
+eq(got.credVer, 2, "credVer 数字回读")
+
+-- 数字形态的密码不能被 tonumber 吃掉
+local b2 = {}
+for k, v in pairs(b) do b2[k] = v end
+b2.password = "12345678"
+ok(link.set_binding(b2), "数字密码 set_binding")
+eq(link.load_binding(true).password, "12345678", "数字密码保持字符串")
+
+-- 缺关键字段必须拒
+local bad = { host = "h", port = 1, clientId = "c" }
+ok(not link.set_binding(bad), "缺 bindingId/nodeKey 应拒")
+
+-- 恢复成测试用的绑定
+ok(link.set_binding(b), "恢复绑定")
+
+-- ---------- 2. 真报文 config.apply ----------
+local body
+local f = io and io.open and io.open("docs/samples/config-apply-node60.json", "rb")
+if f then
+    body = f:read("*a")
+    f:close()
+    print(string.format("样本: config-apply-node60.json (%d B)", #body))
+else
+    print("样本: 读不到文件, 跳过真实 config.apply 分支")
+end
+
+if body then
+    local calls = 0
+    local last_parsed
+    link.S.on_apply = function(p)
+        calls = calls + 1
+        last_parsed = p
+        return true, nil, 12
+    end
+
+    local topic = "$vkbox/v1/b/" .. b.bindingId .. "/c/2/command"
+    local ot, op, act = link.on_frame(topic, body)
+    eq(act, "apply", "动作应为 apply")
+    eq(calls, 1, "on_apply 调用一次")
+    eq(last_parsed.props_n, 60, "交给落盘的是 60 行")
+    eq(ot, "$vkbox/v1/b/" .. b.bindingId .. "/c/2/result", "回执 topic")
+    ok(op and op:find('"status":"applied"', 1, true) ~= nil, "回执 status=applied")
+    ok(op and op:find('"actualRevision":12', 1, true) ~= nil, "回执 actualRevision")
+    ok(op and op:find('"appliedVersion":1', 1, true) ~= nil, "回执 appliedVersion")
+    ok(op and op:find('"operation":"config.apply"', 1, true) ~= nil, "回执 operation")
+
+    -- 3. 同一 requestId 重投 → 不重复落盘
+    local ot2, op2, act2 = link.on_frame(topic, body)
+    eq(act2, "dup", "重投动作应为 dup")
+    eq(calls, 1, "重投不得再调 on_apply")
+    eq(op2, op, "重投回同一份回执")
+
+    -- 4. 落盘失败
+    link.S.last_apply_id, link.S.last_apply_res = nil, nil
+    link.S.on_apply = function() return false, "not enough memory" end
+    local _, op3, act3 = link.on_frame(topic, body)
+    eq(act3, "apply", "失败也走 apply 分支")
+    ok(op3 and op3:find('"status":"failed"', 1, true) ~= nil, "失败回执 status=failed")
+    ok(op3 and op3:find('"code":"APPLY_FAILED"', 1, true) ~= nil, "失败回执 code")
+    ok(op3 and op3:find("not enough memory", 1, true) ~= nil, "失败原因带回 detail")
+
+    -- 5. 非 command 面
+    local _, _, act4 = link.on_frame("$vkbox/v1/b/x/c/1/request", body)
+    eq(act4, "topic", "request 面不算下行指令")
+    -- 子 topic: command/<nodeKey> 也认
+    link.S.last_apply_id, link.S.last_apply_res = nil, nil
+    link.S.on_apply = function() return true, nil, 12 end
+    local _, _, act5 = link.on_frame(topic .. "/nk-1", body)
+    eq(act5, "apply", "command/<nodeKey> 应受理")
+end
+
+-- ---------- 6. config.get ----------
+link.S.last_apply_id = nil
+local ot6, op6, act6 = link.on_frame(
+    "$vkbox/v1/b/" .. b.bindingId .. "/c/2/command",
+    '{"protocolVersion":1,"requestId":"rq-9","operation":"config.get","payload":{}}')
+eq(act6, "report", "config.get 应回 report")
+eq(ot6, "$vkbox/v1/b/" .. b.bindingId .. "/c/2/request", "report 走 request 面")
+ok(op6 and op6:find('"operation":"config.report"', 1, true) ~= nil, "report operation")
+ok(op6 and op6:find('"reportedRevision":12', 1, true) ~= nil, "reportedRevision")
+
+-- ---------- 7. telemetry ----------
+local cap = {}
+link.S.cli = { publish = function(_, t, p, q) cap[#cap + 1] = { t, p, q }; return true end }
+link.S.connected = true
+local ok7 = link.publish_telemetry({ { id = "A1", value = 1, sampledAt = T * 1000 } }, "nk-1")
+ok(ok7, "telemetry publish 应成功")
+eq(#cap, 1, "publish 调用一次")
+eq(cap[1][1], "$vkbox/v1/b/" .. b.bindingId .. "/c/2/telemetry/nk-1", "telemetry topic")
+eq(cap[1][3], 1, "telemetry QoS1")
+ok(cap[1][2]:find('"id":"A1"', 1, true) ~= nil, "telemetry item")
+
+-- node.register
+local rows = { { addr = 0, count = 1, dtype = "uint16", name = "A1", alias = "A1" } }
+ok(link.publish_node_register(rows, "abc"), "node.register publish 应成功")
+eq(#cap, 2, "publish 第二次")
+ok(cap[2][2]:find('"operation":"node.register"', 1, true) ~= nil, "node.register operation")
+
+-- 未连接时发布一律失败
+link.S.connected = false
+ok(not link.publish_telemetry({}, "nk-1"), "断线不得发布")
+
+if fails > 0 then
+    print(string.format("FAIL: 共 %d 项", fails))
+    os.exit(1)
+end
+print("[PASS] test_vkbox_link")
