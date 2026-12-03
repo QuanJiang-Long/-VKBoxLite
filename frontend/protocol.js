@@ -96,6 +96,13 @@
     // 只在 sniff 面板打开时开、关面板就关 —— 没人看的时候设备一个字节都不发。
     inferWatch: (on) => 'W:INFERWATCH=' + (on ? '1' : '0'),
 
+    // ---- 平台绑定 ($vkbox/v1, 2026-12) ----
+    // 平台档的连接凭据不再走 W:MQTT: 那份是"用户自己的 broker"(手动档)。
+    // 平台那一份由配对工具签发, 用 W:BIND 写进设备 fskv(vb_bind),
+    // 设备只认这一份 —— 两套凭证互不覆盖, 切档不清手动档的密码。
+    writeBind: (o) => 'W:BIND=' + JSON.stringify(o),
+    readBind:  ()  => 'R:BIND',
+
     // ---- sniff 别名表 (2026-10) ----
     // 用户在推断表里给 reg<addr> 起的 id/name。存设备 fskv(ds_alias),
     // 生效范围: sniff 档的 U2 拓扑属性 id/name + U4 数据项 id/name,

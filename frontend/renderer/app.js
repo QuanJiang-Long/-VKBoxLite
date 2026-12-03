@@ -156,6 +156,10 @@ const el = new Proxy({
   pMqHost: $('pMqHost'), pMqPort: $('pMqPort'), pMqSsl: $('pMqSsl'),
   pMqInterval: $('pMqInterval'),
   pMqKeepSession: $('pMqKeepSession'),
+  // 2026-12: 平台绑定($vkbox/v1)。平台档的凭据不再走 W:MQTT(那是手动档
+  //   用户自己的 broker), 而是配对工具签发的一份, 用 W:BIND 写进设备。
+  pBtnBind: $('pBtnBind'), pBtnBindStat: $('pBtnBindStat'),
+  pBindJson: $('pBindJson'), pBindHint: $('pBindHint'),
   // ====== 共享元素 (仅在 tab0/tabSniff 用, 没拆) ======
   stPort: $('stPort'), stDev: $('stDev'), stSn: $('stSn'), stMode: $('stMode'),
   stMqtt: $('stMqtt'), stMsg: $('stMsg'), toast: $('toast'),
@@ -2649,6 +2653,10 @@ document.querySelectorAll('#mBtnReadCfg, #pBtnReadCfg, #btnReadCfg').forEach(b =
 document.querySelectorAll('#mBtnSaveCfg, #btnSaveCfg').forEach(b => { b.onclick = saveCfg; });
 document.querySelectorAll('#pBtnPullCfg, #btnPullCfg').forEach(b => { b.onclick = pullCfg; });
 document.querySelectorAll('#mBtnAddReg, #btnAddReg').forEach(b => { b.onclick = addParamRow; });
+// 2026-12: 平台绑定($vkbox/v1)。写在 platform 档的 MQTT 子页里 ——
+//   凭据是平台签发的那一份, 和手动档 W:MQTT 的用户 broker 是两套东西。
+if (el.pBtnBind) el.pBtnBind.onclick = writeBind;
+if (el.pBtnBindStat) el.pBtnBindStat.onclick = readBind;
 document.querySelectorAll('#mBtnReadVal, #pBtnReadVal, #btnReadVal').forEach(b => { b.onclick = readVal; });
 el.btnReadVal.onclick = readVal;
 // Step 2f: importCfg / exportCfg 拆 m/p 后, 顶部 btnImport / btnExport

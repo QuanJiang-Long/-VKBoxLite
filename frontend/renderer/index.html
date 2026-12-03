@@ -695,6 +695,21 @@ body.mq-manual .auto-only{display:none !important;}
                     </div>
                 </div>
                 <div class="panel">
+                    <div class="panel-title">平台绑定（$vkbox/v1）
+                        <div class="spacer"></div>
+                        <button class="sm" id="pBtnBindStat">查绑定状态</button>
+                    </div>
+                    <div class="form-row" style="align-items:flex-start;">
+                        <label style="padding-top:5px;">绑定凭据</label>
+                        <textarea id="pBindJson" rows="4" style="flex:1;min-width:240px;font-family:monospace;font-size:12px;"
+                            placeholder='粘贴配对工具产出的 pair_*.json 全文，或只贴 {"host":"dz.voltkun.com","port":1883,"clientId":"...","username":"...","password":"...","bindingId":"...","nodeKey":"nk-1"}'></textarea>
+                    </div>
+                    <div style="margin-top:10px;display:flex;gap:8px;align-items:center;">
+                        <button id="pBtnBind" class="primary">写入绑定</button>
+                        <span class="hint" id="pBindHint">未查询</span>
+                    </div>
+                </div>
+                <div class="panel">
                     <div class="panel-title">状态</div>
                     <div class="kv-grid">
                         <!-- Step 2i: 同 manual tab, 17 字段砍到 9 -->

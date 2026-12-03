@@ -346,6 +346,98 @@ async function pullCfg() {
   }
 }
 
+//=====================================================================
+// 平台绑定 ($vkbox/v1, 2026-12)
+//=====================================================================
+// 平台档的 MQTT 凭据不走 W:MQTT —— 那份是【手动档用户自己的 broker】。
+// 平台这一份是配对工具(claim/prepare/activate)签发的: bindingId + clientId +
+// 用户名 + 32 位密钥 + 节点号。设备只认这份(存 fskv 的 vb_bind)。
+//
+// 这里只做"把凭据搬进设备"这一步:
+//   粘贴 pair_*.json 全文 → 挑出需要的字段 → W:BIND → 设备存盘并重连。
+// 配对本身(claim/prepare/activate)在 PC 侧跑 tools/pair_probe.js, 不在这里。
+function pickBindFields(o) {
+  const url = String(o.url || '');
+  const host = o.host || (url ? (url.replace(/^[a-z]+:\/\//i, '').split('/')[0] || '') : '');
+  return {
+    host: host,
+    port: o.port || 1883,
+    ssl: !!(o.ssl === true || o.ssl === 1 || o.ssl === '1' || o.ssl === 'true'),
+    clientId: o.clientId || o.client_id || '',
+    username: o.username || o.user || '',
+    password: o.password || o.secret || '',
+    bindingId: o.bindingId || '',
+    nodeKey: o.nodeKey || 'nk-1',
+    credVer: o.credVer || o.credentialVersion || 1,
+    nodeSn: o.nodeSn || o.sn || '',
+    slave: o.slave || 1,
+  };
+}
+
+function bindHint(msg) {
+  if (el.pBindHint) el.pBindHint.textContent = msg;
+}
+
+async function writeBind() {
+  const raw = (el.pBindJson && el.pBindJson.value || '').trim();
+  if (!raw) {
+    toast('先粘贴绑定凭据');
+    return;
+  }
+  let obj;
+  try {
+    obj = JSON.parse(raw);
+  } catch (e) {
+    toast('JSON 解析失败：' + e.message);
+    return;
+  }
+  const b = pickBindFields(obj || {});
+  const missing = ['host', 'clientId', 'username', 'password', 'bindingId']
+    .filter(k => !b[k]);
+  if (missing.length) {
+    toast('凭据缺字段：' + missing.join('、'));
+    bindHint('缺字段：' + missing.join('、'));
+    return;
+  }
+  const btn = el.pBtnBind;
+  const oldText = btn ? btn.textContent : '';
+  if (btn) { btn.textContent = '写入中…'; btn.disabled = true; }
+  try {
+    const r = await sendCmd(Protocol.Enc.writeBind(b), 'BIND', 8000);
+    if (r.ok) {
+      bindHint('已绑定 ' + b.bindingId);
+      status('绑定已写入设备（bindingId=' + b.bindingId + '）', true);
+      toast('绑定已写入设备');
+    } else {
+      bindHint('写入失败');
+      status('绑定写入失败：' + (r.raw || ''), false);
+      toast('绑定写入失败');
+    }
+  } catch (e) {
+    bindHint('写入失败：' + e.message);
+    status('绑定写入失败：' + e.message, false);
+    toast('绑定写入失败：' + e.message);
+  } finally {
+    if (btn) { btn.textContent = oldText; btn.disabled = false; }
+  }
+}
+
+async function readBind() {
+  try {
+    const r = await sendCmd(Protocol.Enc.readBind(), 'BIND', 5000);
+    const d = r.data || {};
+    if (d.paired) {
+      bindHint('已绑定 ' + (d.bindingId || '') + ' · ' + (d.host || '') + ':' + (d.port || ''));
+      status('设备已绑定平台（' + (d.bindingId || '') + '）', true);
+    } else {
+      bindHint('未绑定');
+      status('设备未绑定平台，请先写入绑定凭据', false);
+    }
+  } catch (e) {
+    bindHint('查询失败：' + e.message);
+  }
+}
+
 // 把平台拉回的配置填进表单。只填不存：W:CFG/W:MQTT 全由用户点保存触发
 // Step 2f: 拆 m/p 分支, pre 由 pullCfg 传 cfgPrefix() 进来
 function fillFormFromPlatform(d, pre) {
