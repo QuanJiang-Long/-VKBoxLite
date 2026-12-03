@@ -40,3 +40,4 @@ package-lock.json
 
 # 本地机密（配对凭证/票据/secret），不进仓库
 .local/
+luac.out
