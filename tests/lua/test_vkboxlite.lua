@@ -81,6 +81,17 @@ eq(p.comm and p.comm.parity, 0, "parity N -> 0")
 eq(p.devices[1] and p.devices[1].addr, "1", "设备从站地址")
 eq(p.devices[1] and p.devices[1].comm, "rtu__dev_ttyS1", "设备 comm")
 
+-- 节点级 60 点折成 cfg.normalize_poll 能吃的表(platform apply 落盘主路径)
+local pc = vkboxlite.to_poll(p, { baud = 4800, interval_ms = 5000, timeout_ms = 500 })
+eq(pc.baud, 9600, "to_poll 节点级 baud")
+eq(pc.slave, 1, "to_poll 节点级 slave")
+eq(#pc.regs, 60, "to_poll regs 60")
+eq(pc.regs[60].name, "A60", "to_poll 第 60 行 name")
+local cfgmod = require "cfg"
+local npc, nperr = cfgmod.normalize_poll(pc, true)
+ok(npc ~= nil, "normalize_poll 接受平台点表: " .. tostring(nperr))
+if npc then eq(#npc.regs, 60, "normalize 后 60 行") end
+
 -- ---------- 生成 ----------
 local reg = vkboxlite.payload_node_register({
     nodeKey = "nk-1", deviceName = "从站1", commName = "rtu1",

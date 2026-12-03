@@ -32,6 +32,21 @@ local mqttcfg = require "iot/mqttcfg"
 local pubsched = require "iot/pubsched"   -- 12-fix-4: 统一上报调度(节奏都在那管)
 local collector = require "data/collector"
 local cfgstore = require "cfg"
+
+-- ⚠️ 2026-12: 新平台协议($vkbox/v1)接入层。惰性加载 —— manual 档一个字节都不占。
+--   platform 档的连接参数来自 fskv 的 vb_bind(W:BIND 写入), 不再读 mqttcfg:
+--   manual 连用户自己的 broker, platform 连平台, 两套凭证互不覆盖。
+local link_mod, link_tried = nil, false
+local function get_link()
+    if not link_tried then
+        link_tried = true
+        local ok, m = pcall(require, "iot/vkboxlite_link")
+        link_mod = ok and m or nil
+        if not link_mod then log.warn("iot", "vkboxlite_link 加载失败") end
+    end
+    return link_mod
+end
+local function get_codec() return util.try("iot/vkboxlite") end
 -- ⚠️ 2026-11-19: bus/mon 改成惰性 require(同 pullcfg / bus/poll 的思路)。
 --   嗅探模块 23.3KB 源码, 实测加载进 Lua 堆约 23KB。manual/platform 档只在
 --   "实时刷推断表"这类嗅探专用路径上碰它, 顶层 require 等于让这两个档白背
@@ -170,6 +185,20 @@ function M.pullcfg_loaded()
 end
 
 local S = {}
+
+-- 当前档位: platform 走新协议链路; manual 走用户 broker(老逻辑); 其余不连。
+--   lane_hint 只由 set_manual(true) 写(manual 要立刻生效); platform 不设 hint,
+--   等 ctrl 把 S.cur 改成 platform 后由 1 秒巡检自然切过去 —— 因为 sniff 也会
+--   调 set_manual(false), 不能把 false 直接当 platform。
+local function lane()
+    if S.lane_hint then return S.lane_hint end
+    local m = get_mode()
+    if m == "platform" or m == "pollpull" then return "platform" end
+    if m == "manual" then
+        return mqttcfg.load().manual_on and "manual" or "off"
+    end
+    return "off"
+end
 
 -- 大块分配前按水位回收一次。
 -- ⚠️ 完整回收有毫秒级停顿, 所以【只在超水位时做】, 而且放在 iot 的
@@ -591,6 +620,129 @@ local function build_items()
         end
     end
     return items
+end
+
+-- ===== 新平台协议($vkbox/v1)上行 =====
+-- 只发 collector 里已采到的点; id 直接用配置里的 name(平台属性 id 就是它)。
+-- 60 点 payload ≈ 3KB, 一次拼成; 失败由下一轮调度重试。
+local function build_platform_items()
+    pcall(collector.trim_cache)
+    local items = {}
+    local now = os.time()
+    for k, d in pairs(collector.get_all_latest()) do
+        local v = d.value
+        if type(v) == "number" then
+            items[#items + 1] = {
+                id = k, value = v,
+                sampledAt = (tonumber(d.ts) or now) * 1000,
+            }
+        end
+    end
+    return items
+end
+
+local function platform_publish()
+    local lk = get_link()
+    if not lk or not lk.is_connected() then return false, "未连接" end
+    local items = build_platform_items()
+    if #items == 0 then return true, "no data" end
+    local ok, err = lk.publish_telemetry(items)
+    if ok then
+        S.published = (S.published or 0) + 1
+        S.last_pub = os.time()
+        S.dirty = false
+        S.last_err = nil
+        pubsched.sent("prop")
+    else
+        S.failed = (S.failed or 0) + 1
+        S.last_err = tostring(err)
+    end
+    return ok, err
+end
+
+-- 平台下发 config.apply 的落盘回调(由 vkboxlite_link 调用)。
+-- 链路层已经先销毁 MQTT client 并 GC, 这里再停轮询、收两轮垃圾,
+-- 把连续块让给 normalize/save —— 60 点落盘 ~28KB, 不腾就是 OOM。
+local function platform_on_apply(parsed)
+    if type(parsed) ~= "table" or not parsed.props or #parsed.props == 0 then
+        return false, "empty config"
+    end
+    local pm = get_poll()
+    if pm and pm.is_running() then pcall(pm.stop) end
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local codec = get_codec()
+    if not codec then return false, "vkboxlite 编解码不可用" end
+    local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
+    local pc = codec.to_poll(parsed, base)
+    local okcmd, cmdmod = pcall(require, "svc/cmd")
+    if not okcmd or not cmdmod or not cmdmod.commit_config then
+        return false, "svc/cmd 不可用: " .. tostring(cmdmod)
+    end
+    local ok, err = cmdmod.commit_config(pc)
+    if not ok then return false, tostring(err) end
+    -- 平台对账用的版本号: 用下发包里的 baseRevision(与探针实测一致),
+    -- 不是内容哈希 —— 平台 publish-status 认的是这个数字。
+    local rev = tonumber(parsed.baseRevision) or 0
+    return true, nil, rev
+end
+
+-- platform 档 1 秒巡检: 连上后先补一发, 之后按 interval_s 节奏发 telemetry
+local function platform_tick()
+    local lk = get_link()
+    if not lk then return end
+    if not lk.is_connected() then
+        S.plat_conn = false
+        return
+    end
+    local c = mqttcfg.load()
+    if not S.plat_conn then
+        S.plat_conn = true
+        S.last_pub = 0          -- 连上先发一份, 不用等 60s 闸门
+        pubsched.changed("prop")
+    end
+    if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
+        platform_publish()
+    end
+end
+
+-- 单协程管两条腿: platform 走新链路, manual 走老 task_main。
+-- 切档时 ctrl 会改 S.cur, 这里 1 秒内自然发现并换腿。
+local task_main   -- 前向声明: 真正实现在下面(老 manual 逻辑)
+local function lane_loop()
+    while S.want_run do
+        local ln = lane()
+        if ln == "platform" then
+            local lk = get_link()
+            if lk then
+                if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
+                if not lk.is_running() then lk.start() end
+                while S.want_run and lane() == "platform" do
+                    local ok, err = pcall(platform_tick)
+                    if not ok then
+                        log.warn("iot", "platform tick error: " .. tostring(err))
+                        collectgarbage("collect")
+                    end
+                    if sys then sys.wait(1000) else break end
+                end
+                if lane() ~= "platform" then lk.stop() end
+            elseif sys then
+                sys.wait(2000)
+            end
+        elseif ln == "manual" then
+            local ok, err = pcall(task_main)
+            if not ok then
+                log.warn("iot", "task_main error, restart: " .. tostring(err))
+                pcall(collector.trim_cache)
+                local mredo = monmod(false)
+                if mredo then pcall(mredo.trim_reqs) end
+                collectgarbage("collect")
+            end
+            if sys then sys.wait(1000) end
+        elseif sys then
+            sys.wait(1000)
+        end
+    end
 end
 
 -- 识别闸门 (2026-10): sniff 档识别未成功(识别中/无结果/兜底失败)时不上报。
@@ -1849,6 +2001,13 @@ end
 -- 只回一次（p.replied 去重）；msgId 与 D1 下发包里的一致，平台据此核销。
 -- 现在拉取成功即自动保存生效，所以回执也跟着自动发，不需要用户点保存。
 local function reply_config()
+    -- 新协议: 落盘后只需发一句 config.report(链路层会带最新 revision);
+    -- 配置回执(result)由 vkboxlite_link 在 apply 后自己发。
+    if lane() == "platform" then
+        local lk = get_link()
+        if lk then lk.request_report() end
+        return true
+    end
     local p = S.pull
     if p.replied then return true end
     if not p.msg_id or p.msg_id == "" then return true end
@@ -2004,7 +2163,10 @@ local function pull_active() return pulling() end
 -- 拉取是否正在进行(connecting/helloing/waiting)。导出给 W:PULLCFG 判重:
 -- pull_start() 对"已在拉取中"改成返回 true, 调用方就分不出是新一轮
 -- 启动还是复用旧的一轮, 判重只能由它自己来
-function M.pulling() return pulling() end
+function M.pulling()
+    if lane() == "platform" then return false end
+    return pulling()
+end
 
 -- 不要求 MQTT 已连上: 只要配好服务器地址/端口, 设备自己去连, 连上再握手。
 -- 这是新设备首次使用的正常顺序(先配 MQTT, 再拉配置)。
@@ -2019,37 +2181,39 @@ function M.pulling() return pulling() end
 -- 数据和寄存器表不动
 function M.set_manual(on)
     on = on and true or false
-    local c = mqttcfg.load()
-    -- 档位没变就不必断开重连: 白丢一次心跳, 还可能撞上正在进行的拉取握手
-    if not not c.manual_on == on then return false end
-    c.manual_on = on
-    if on then
-        -- 手动<-自动: 不用动 broker。host/port 是两档共用的(mqttcfg L12), 
-        -- 手动档用户会自己填地址, 动它反而打断"自动档配好的地址切手动档继续用"
-        local ok, err = mqttcfg.save(c)
-        if not ok then return false, err end
-    else
-        -- 自动<-手动: 平台地址必须归位。host/port 虽说是共用字段, 但手动档
-        -- 用户可能填了自建 broker; 带着那个地址发 hello, 没人应答, 只会白等
-        -- 满 35s 再报超时, 用户根本看不出是地址错了。
-        -- 只在这条切换路径上重置, 不动 normalize 的语义。
-        -- auto.pass 要带过去: 那是用户自己设的平台凭证密码, 丢了会静默退回
-        -- 内置默认密码, 表现为"我改过密码怎么不生效"
-        local d = mqttcfg.default
-        local ok, err = mqttcfg.save({
-            host = d.host, port = d.port, ssl = d.ssl,
-            manual_on = false,
-            auto = { pass = c.auto and c.auto.pass or "" },
-        })
-        if not ok then return false, err end
-    end
+    -- ⚠️ 不再改 mqttcfg: platform 的凭证在 fskv 的 vb_bind, manual 的凭证在
+    --   mqttcfg。老实现切 platform 时把 host/port 重置成平台默认值、normalize
+    --   又清掉手动档的 user/pass —— 切回 manual 用户的 broker 就没了。
+    if on then S.lane_hint = "manual" else S.lane_hint = nil end
+    S.plat_pending = not on
     destroy_client()
-    M.kick()
-    log.info("iot", "mqtt manual_on ->", tostring(on))
+    S.backoff = 1
+    S.kick_flag = true
+    if not on then
+        -- 进 platform: 先把旧 client 收掉(省 ~20KB), 链路由 lane_loop 起来
+        collectgarbage("collect")
+    else
+        -- 回 manual: 停掉新链路, 让老 task_main 接管
+        local lk = get_link()
+        if lk then lk.stop() end
+    end
+    log.info("iot", "lane manual ->", tostring(on))
     return true
 end
 
 function M.pull_start()
+    -- platform 档: 新协议不需要 hello/等待 configSnapshot。
+    --   链路连上就会自动发 config.report, 平台按需下发 config.apply。
+    if S.plat_pending or lane() == "platform" then
+        local lk = get_link()
+        if not lk then return false, "vkboxlite_link 不可用" end
+        lk.start()
+        lk.request_report()
+        S.pull.state = "done"
+        S.pull.msg = "platform 档: 等待平台下发"
+        S.pull.result = nil
+        return true
+    end
     -- 已在拉取中就直接当成功: 调用方主要是 ctrl.switch_mode, 它不该因为
     -- "重复请求"就把整个切模式判失败。W:PULLCFG 那边自己先查 busy 再调
     if pull_active() then return true end
@@ -2072,6 +2236,18 @@ function M.pull_start()
 end
 
 function M.pull_status()
+    if lane() == "platform" then
+        local lk = get_link()
+        local st = lk and lk.status() or {}
+        return {
+            state = st.connected and "done" or "connecting",
+            msg = st.connected and "已连接平台，等待下发" or "连接平台中",
+            src = "platform",
+            replied = st.applied or 0,
+            push_n = st.applied or 0,
+            mqtt = { pub = st.host, sub = st.port },
+        }
+    end
     local p = S.pull
     local r = { state = p.state, msg = p.msg }
     if p.result then
@@ -2198,6 +2374,18 @@ end
 -- 失败不回滚切模式 —— 进模式那一刻 MQTT 可能还没连上(set_manual 刚触发
 -- 断开重连), 补发由 task_main 的"连接后补发"分支负责
 function M.hello()
+    if lane() == "platform" then
+        -- 新协议没有 hello: 报一次 node.register + config.report 就是"我上线了"
+        local lk = get_link()
+        if not lk then return false, "vkboxlite_link 不可用" end
+        local c = active_cfg()
+        local rows = c and c.regs or {}
+        local codec = get_codec()
+        local rev = codec and codec.revision(rows) or ""
+        local ok, err = lk.publish_node_register(rows, rev)
+        lk.request_report()
+        return ok, err
+    end
     if not S.client or not S.connected then return false, "未连接" end
     return send_hello()
 end
@@ -2345,9 +2533,9 @@ local function refresh_subs()
     log.info("iot", "subs changed by mode, reconnect: [" .. table.concat(want, " ") .. "]")
 end
 
-local function task_main()
+function task_main()
     S.want_run = true
-    while S.want_run do
+    while S.want_run and lane() == "manual" do
         -- 拉取状态机要在未连接时也能跑(connecting 态就是等连接), 所以放分支外
         -- 12-fix-6: 推断表多出新地址 → 主动推给前端(用户 2026-10-28
         --   要求: 前端不用手动刷新推断表)。只在用户看着 sniff 面板时推
@@ -2850,33 +3038,16 @@ function M.start()
     end
     reset_state()
     S.want_run = true
+    -- 新协议落盘回调: 链路层销毁 client + GC 后调这里, 写 ds_pull 并重启轮询。
+    --   只在该档真的要用链路时才加载, manual 档不白占 ~15KB。
+    if lane() == "platform" then
+        local lk0 = get_link()
+        if lk0 then lk0.S.on_apply = platform_on_apply end
+    end
     if sys then
-        -- ⚠️ 12-fix-8 (2026-10-28): 给上报协程套一层 pcall。
-        --   现场崩溃日志:
-        --     18:28:35.367 E/mem memory allocation failed total 307192,
-        --                   used 302880, alloc 320
-        --     18:28:35.383 E/user.coroutine.resume not enough memory
-        --                   iot.lua:1898
-        --     18:28:35.886 E/main Lua VM exit!! reboot in 15000ms
-        --   堆用到 98.6% 时, 这一轮里任何一次分配失败都会把协程带死,
-        --   LuatOS 判定成致命错误 -> 整个 VM 退出 -> 设备重启(现场"翻页
-        --   就崩了")。这里兜住: 死一轮就清缓存 + 回收, 再拉起来,
-        --   最多丢一轮上报, 不再连累整个设备。
-        sys.taskInit(function()
-            while true do
-                local want = S.want_run
-                local ok, err = pcall(task_main)
-                if ok then break end          -- 正常退出(want_run=false)
-                log.warn("iot", "task_main error, restart: " .. tostring(err))
-                S.want_run = want              -- 恢复用户原本的意图
-                if not want then break end
-                pcall(collector.trim_cache)
-                local mredo = monmod(false)
-                if mredo then pcall(mredo.trim_reqs) end
-                collectgarbage("collect")
-                if sys then sys.wait(1000) end
-            end
-        end)
+        -- 12-fix-8 的 pcall/重启兜底已经收进 lane_loop: 死一轮就清缓存 +
+        -- 回收再拉起来, 不再连累整个设备。lane_loop 同时管 platform/manual 两条腿。
+        sys.taskInit(lane_loop)
     end
     log.info("iot", "started")
     return true
@@ -2886,13 +3057,25 @@ function M.is_running() return S.want_run end
 
 -- 25-fix: 暴露 MQTT 当前连接状态 (S.connected 是 local, 外部读不到)
 --   ctrl.lua 在切 platform 档时用它做前置检查
-function M.is_connected() return S.connected == true end
+function M.is_connected()
+    if lane() == "platform" then
+        local lk = get_link()
+        return lk and lk.is_connected() or false
+    end
+    return S.connected == true
+end
 
 function M.report_now()
+    if lane() == "platform" then return platform_publish() end
     return publish()
 end
 
 function M.kick()
+    if lane() == "platform" then
+        local lk = get_link()
+        if lk then lk.kick() end
+        return
+    end
     destroy_client()
     S.backoff = 1
     S.kick_flag = true
@@ -2907,6 +3090,14 @@ function M.hold(on)
     on = on and true or false
     if S.hold == on then return end
     S.hold = on
+    if lane() == "platform" then
+        local lk = get_link()
+        if lk then
+            if on then lk.stop() else lk.start() end
+        end
+        log.info("iot", "hold=" .. tostring(on))
+        return
+    end
     if on then
         -- 上传窗口一开就把 client 收掉, 【包括已经连上的那条】。
         --   理由: 连接态本身也常驻 ~10KB Lua(LuatOS 的 mqtt 客户端 + 订阅表),
@@ -2936,7 +3127,7 @@ function M.status()
     -- 未建连时按当前档次兜底算一份, 与 try_connect 同源, 否则这几行在
     -- 建连前是空的, 而 CONACK 0x05 时现场最需要看的正是 clientId/user/pub/sub
     local prof = mqttcfg.profile(device_id())
-    return {
+    local s = {
         want_run = S.want_run,
         connected = S.connected,
         subscribed = S.subscribed,
@@ -3001,6 +3192,33 @@ function M.status()
         --   R:STAT 是人工查看路径, 在这里读一次零常态开销。
         lua_kb = lua_kb(),
     }
+    if lane() == "platform" then
+        local lk = get_link()
+        local st = lk and lk.status() or {}
+        local ver = tostring(st.credVer or 1)
+        s.protocol = "$vkbox/v1"
+        s.connected = st.connected or false
+        s.subscribed = st.subscribed or false
+        s.paired = st.paired
+        s.binding_id = st.bindingId
+        s.node_key = st.nodeKey
+        s.platform_rev = st.revision
+        s.platform_applied = st.appliedVersion
+        s.platform = st
+        s.manual_on = false
+        s.connected = st.connected or false
+        if st.host then s.host = st.host end
+        if st.port then s.port = st.port end
+        if st.bindingId then
+            s.pub = "$vkbox/v1/b/" .. st.bindingId .. "/c/" .. ver ..
+                "/telemetry/" .. tostring(st.nodeKey or "")
+            s.sub = "$vkbox/v1/b/" .. st.bindingId .. "/c/" .. ver .. "/command"
+            s.pub_topics = { s.pub }
+            s.sub_list = { s.sub }
+        end
+        if st.last_err then s.last_err = st.last_err end
+    end
+    return s
 end
 
 reset_state()

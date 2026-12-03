@@ -1498,6 +1498,31 @@ local function reg_cmds()
         if ok then M.reply("RET:MQTT=OK") else M.reply("RET:FAIL:MQTT:" .. tostring(err)) end
     end)
 
+    -- W:BIND: PC 工具下发平台绑定凭据($vkbox/v1)。设备只存 fskv 的 vb_bind,
+    --   不主动切模式 —— 切档仍由 W:MODE 做(它才写 ds_sys.boot_mode)。
+    --   字段: host/port/ssl/clientId/username/password/bindingId/nodeKey/credVer/nodeSn
+    M.reg("W:BIND", function(arg)
+        local t = jdecode(arg)
+        if not t then
+            -- 兼容 k=v / k=v&k=v 文本(老工具/串口手敲)
+            t = {}
+            for k, v in tostring(arg or ""):gmatch("([%w_]+)=([^&,\r\n]*)") do t[k] = v end
+        end
+        local okm, lk = pcall(require, "iot/vkboxlite_link")
+        if not okm or not lk then return M.reply("RET:FAIL:BIND:no module") end
+        local ok, err = lk.set_binding(t)
+        if not ok then return M.reply("RET:FAIL:BIND:" .. tostring(err)) end
+        log.info("cmd", "W:BIND ok bindingId=" .. tostring(t.bindingId))
+        M.reply("RET:BIND=OK")
+    end)
+
+    -- R:BIND: 绑定/会话状态(不含 secret, 前端只读展示用)
+    M.reg("R:BIND", function()
+        local okm, lk = pcall(require, "iot/vkboxlite_link")
+        if not okm or not lk then return M.reply("RET:FAIL:BIND:no module") end
+        reply_json("RET:BIND=", jencode(lk.status()))
+    end)
+
     -- W:MQTTRC: 只重连, 不写配置
     M.reg("W:MQTTRC", function()
         if not iot then return M.reply("RET:FAIL:MQTTRC:no iot") end

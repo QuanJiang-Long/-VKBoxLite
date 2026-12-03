@@ -65,6 +65,19 @@ eq(link.load_binding(true).password, "12345678", "数字密码保持字符串")
 local bad = { host = "h", port = 1, clientId = "c" }
 ok(not link.set_binding(bad), "缺 bindingId/nodeKey 应拒")
 
+-- 兼容 .local/pair_*.json 的字段名: url/secret/credentialVersion
+local alias = {
+    url = "wss://dz.voltkun.com/mqtt", secret = "s-1",
+    clientId = "vkbox-x-c1", username = "gwc_x",
+    bindingId = "b-alias", nodeKey = "nk-1", credentialVersion = 3,
+}
+ok(link.set_binding(alias), "url/secret 别名 set_binding")
+local ga = link.load_binding(true)
+eq(ga.host, "dz.voltkun.com", "url -> host")
+eq(ga.port, 1883, "url 无端口 -> 1883")
+eq(ga.password, "s-1", "secret -> password")
+eq(ga.credVer, 3, "credentialVersion -> credVer")
+
 -- 恢复成测试用的绑定
 ok(link.set_binding(b), "恢复绑定")
 

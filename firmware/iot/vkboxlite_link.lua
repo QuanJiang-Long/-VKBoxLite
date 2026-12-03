@@ -65,9 +65,9 @@ M.S = S
 local K_BIND = "vb_bind"
 local ORDER = {
     "host", "port", "ssl", "clientId", "username", "password",
-    "bindingId", "nodeKey", "credVer", "nodeSn", "revision", "appliedVersion",
+    "bindingId", "nodeKey", "credVer", "nodeSn", "slave", "revision", "appliedVersion",
 }
-local NUMK = { port = true, credVer = true, appliedVersion = true }
+local NUMK = { port = true, credVer = true, appliedVersion = true, slave = true }
 local BOOLK = { ssl = true }
 
 local function kv()
@@ -134,6 +134,18 @@ end
 -- W:BIND 用：从工具下发的一份凭据。缺关键字段一律拒，别把半份写进 flash
 function M.set_binding(t)
     if type(t) ~= "table" then return false, "not table" end
+    -- 兼容 .local/pair_*.json 的字段名(secret/credentialVersion/url)
+    if (not t.password or t.password == "") and t.secret then t.password = t.secret end
+    if (not t.username or t.username == "") and t.user then t.username = t.user end
+    if not t.credVer and t.credentialVersion then t.credVer = t.credentialVersion end
+    if (not t.clientId or t.clientId == "") and t.client_id then t.clientId = t.client_id end
+    -- 只有 url 时从 url 里取 host；平台实测走 1883 明文, 端口缺省 1883
+    if (not t.host or t.host == "") and t.url then
+        local h, p = tostring(t.url):match("^%a+://([^/:]+):?(%d*)")
+        if h and h ~= "" then t.host = h end
+        if p and p ~= "" then t.port = tonumber(p) end
+    end
+    if not t.port or t.port == "" then t.port = 1883 end
     for _, k in ipairs({ "host", "port", "clientId", "bindingId", "nodeKey" }) do
         if t[k] == nil or t[k] == "" then return false, "missing " .. k end
     end
@@ -154,6 +166,7 @@ function M.status()
         bindingId = b.bindingId, clientId = b.clientId,
         nodeKey = b.nodeKey, nodeSn = b.nodeSn,
         host = b.host, port = b.port, ssl = b.ssl,
+        credVer = tonumber(b.credVer) or 1,
         revision = tonumber(b.revision) or 0,
         appliedVersion = tonumber(b.appliedVersion) or 0,
         connected = S.connected, subscribed = S.subscribed,
