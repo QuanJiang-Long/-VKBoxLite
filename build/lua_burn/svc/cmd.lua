@@ -2063,4 +2063,9 @@ end
 
 _G.vcom_handle = function(line) return M.handle(line) end
 
+
+
+
+M.commit_config = commit_config
+
 return M
