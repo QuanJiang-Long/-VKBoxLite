@@ -1,0 +1,156 @@
+--[[
+test_vkbox.lua —— $vkbox/v1 编解码单测
+
+用【平台真报文】跑: docs/samples/config-apply-node60.json
+  (2026-12-02 真机下发, 11037B, 节点级 60 点)
+文件读不到时(比如模拟器暂存目录)退回合成报文, 核心断言不跳过。
+
+验什么:
+  1. 解析: 60 行、地址 0..59、uint16、串口参数、设备 addr、targetVersion/baseRevision;
+  2. 生成: node.register 60 点 ≈ 8.4KB, telemetry 60 条, result 回执, envelope 信封;
+  3. 兼容: 网关级形状(deviceTSL / interfaceName / serialPort / parity:"none")也要能解析。
+
+跑法(仓库根):  tools\run_lua_tests.bat test_vkbox.lua
+]]
+
+local fails = 0
+local function eq(a, b, what)
+    if a ~= b then
+        print(string.format("FAIL: %s (期望 %s, 实际 %s)", what, tostring(b), tostring(a)))
+        fails = fails + 1
+    end
+end
+local function ok(c, what)
+    if not c then
+        print("FAIL: " .. what)
+        fails = fails + 1
+    end
+end
+
+local vkbox = require "iot/vkbox"
+
+-- ---------- 真报文 ----------
+local body
+local f = io and io.open and io.open("docs/samples/config-apply-node60.json", "rb")
+if f then
+    body = f:read("*a")
+    f:close()
+    print(string.format("样本: docs/samples/config-apply-node60.json (%d B)", #body))
+else
+    print("样本: 读不到文件, 用合成报文")
+end
+
+if not body then
+    local p = {}
+    for i = 0, 59 do
+        p[#p + 1] = string.format(
+            '{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,' ..
+            '"modbus":{"slave":1,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}', i + 1, i + 1, i)
+    end
+    body = '{"protocolVersion":1,"operation":"config.apply","payload":{"targetVersion":1,"baseRevision":12,' ..
+        '"scope":["node:VL20061117001-1"],"configSnapshot":{"targeted":true,' ..
+        '"tsl":{"name":"ts_point","properties":[' .. table.concat(p, ",") .. ']},' ..
+        '"commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,' ..
+        '"param":{"portName":"/dev/ttyS1","baudRate":9600,"dataBits":8,"stopBits":1,"parity":"N"}}],' ..
+        '"devices":[{"name":"VL20061117001-1","protocol":"modbus","comm":"rtu__dev_ttyS1",' ..
+        '"addr":"1","tslName":"ts_point"}]},"deleteResourceIds":[],"takeover":true}}'
+end
+
+local p, err = vkbox.parse_config_apply(body)
+ok(p ~= nil, "解析失败: " .. tostring(err))
+if not p then os.exit(1) end
+
+eq(p.props_n, 60, "点表行数")
+eq(p.targetVersion, 1, "targetVersion")
+eq(p.baseRevision, 12, "baseRevision")
+eq(p.takeover, true, "takeover")
+eq(p.targeted, true, "targeted(节点级)")
+eq(p.scope[1], "node:VL20061117001-1", "scope[1]")
+
+eq(p.props[1].addr, 0, "第 1 行地址")
+eq(p.props[60].addr, 59, "第 60 行地址")
+eq(p.props[1].dtype, "uint16", "ushort -> uint16")
+eq(p.props[1].name, "A1", "第 1 行 name")
+eq(p.props[1].count, 1, "第 1 行 count")
+
+eq(p.comm and p.comm.port, "/dev/ttyS1", "串口 portName")
+eq(p.comm and p.comm.baud, 9600, "波特率")
+eq(p.comm and p.comm.databits, 8, "数据位")
+eq(p.comm and p.comm.stopbits, 1, "停止位")
+eq(p.comm and p.comm.parity, 0, "parity N -> 0")
+eq(p.devices[1] and p.devices[1].addr, "1", "设备从站地址")
+eq(p.devices[1] and p.devices[1].comm, "rtu__dev_ttyS1", "设备 comm")
+
+-- ---------- 生成 ----------
+local reg = vkbox.payload_node_register({
+    nodeKey = "nk-1", deviceName = "从站1", commName = "rtu1",
+    slaveAddr = 1, rows = p.props, revision = "rev-test",
+})
+ok(#reg > 7000 and #reg < 12000,
+    string.format("node.register 体积应 ~8.4KB, 实际 %dB", #reg))
+eq(select(2, reg:gsub('"id":', "")), 60, "node.register 属性条数")
+eq(select(2, reg:gsub("{", "")), select(2, reg:gsub("}", "")), "node.register 花括号配平")
+ok(reg:find('"dataType":"ushort"', 1, true) ~= nil, "uint16 回写成 ushort")
+ok(reg:find('"owner":"platform"', 1, true) ~= nil, "owner=platform")
+
+local items = {}
+for i = 1, 60 do
+    items[i] = { id = "A" .. i, value = i * 1.5, sampledAt = 1793600000000 + i }
+end
+local tel = vkbox.telemetry({ bindingId = "b-1", now = 1000 }, "nk-1", items)
+eq(select(2, tel:gsub('"quality":"good"', "")), 60, "telemetry 条数")
+ok(tel:find('"value":1.5', 1, true) ~= nil, "value 保留小数")
+ok(tel:find('"value":null', 1, true) == nil, "没有异常值")
+
+local res = vkbox.result({ requestId = "rq-1", bindingId = "b-1" },
+    { appliedVersion = 1, actualRevision = 12 })
+ok(res:find('"status":"applied"', 1, true) ~= nil, "result status")
+ok(res:find('"actualRevision":12', 1, true) ~= nil, "result actualRevision")
+ok(res:find('"requestId":"rq-1"', 1, true) ~= nil, "result requestId")
+
+local env = vkbox.envelope("config.report",
+    { bindingId = "b-1", credentialVersion = 3, now = 1793600000, reqId = "rq-x" },
+    vkbox.payload_config_report({ reportedRevision = 12, appliedVersion = 12 }))
+ok(env:find('"issuedAt":1793600000', 1, true) ~= nil, "envelope issuedAt")
+ok(env:find('"expiresAt":1793600300', 1, true) ~= nil, "envelope expiresAt(默认 300s)")
+ok(env:find('"credentialVersion":3', 1, true) ~= nil, "envelope credentialVersion")
+
+eq(vkbox.topic("b-1", 1, "telemetry", "nk-1"),
+    "$vkbox/v1/b/b-1/c/1/telemetry/nk-1", "telemetry topic")
+eq(vkbox.topic("b-1", 1, "result"), "$vkbox/v1/b/b-1/c/1/result", "result topic")
+
+-- ---------- 网关级形状兼容 ----------
+local gw = '{"protocolVersion":1,"operation":"config.apply","payload":{"targetVersion":12,"baseRevision":0,' ..
+    '"scope":["node:1"],"configSnapshot":{"commInterfaces":[{"interfaceName":"1",' ..
+    '"interfaceType":"mbRTUClient","enabled":1,"param":{"parity":"none","unitId":3,"timeout":3000,' ..
+    '"baudRate":"9600","dataBits":"8","stopBits":"1","serialPort":"1"}}],' ..
+    '"collInterfaces":[{"pollPeriod":2,"offlinePeriod":300}],' ..
+    '"deviceTSL":[{"id":"T1","name":"温度","modbus":{"slave":3,"address":100,"quantity":1,' ..
+    '"functionCode":3,"dataType":"short"}}],"reportServices":[]},"deleteResourceIds":[]}}'
+
+local g = vkbox.parse_config_apply(gw)
+ok(g ~= nil, "网关级解析失败")
+if g then
+    eq(g.props_n, 1, "网关级行数")
+    eq(g.targeted, false, "网关级没有 targeted")
+    eq(g.props[1].addr, 100, "网关级地址")
+    eq(g.props[1].dtype, "int16", "short -> int16")
+    eq(g.props[1].name, "T1", "中文 name 兜底成 id")
+    eq(g.comm.port, "1", "serialPort 别名")
+    eq(g.comm.parity, 0, "parity none -> 0")
+    eq(g.comm.unitId, 3, "unitId")
+    eq(g.poll and g.poll.period, 2, "pollPeriod")
+    local c = vkbox.to_poll(g, { baud = 4800, slave = 9, interval_ms = 5000 })
+    eq(c.interval_ms, 2000, "pollPeriod -> interval_ms")
+    eq(c.parity, 0, "to_poll parity")
+end
+
+-- ---------- revision 稳定 ----------
+eq(vkbox.revision(p.props), vkbox.revision(p.props), "revision 同内容同值")
+ok(vkbox.revision(p.props) ~= "", "revision 非空")
+
+if fails > 0 then
+    print(string.format("FAIL: 共 %d 项", fails))
+    os.exit(1)
+end
+print("[PASS] test_vkbox")

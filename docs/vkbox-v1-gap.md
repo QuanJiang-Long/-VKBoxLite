@@ -419,3 +419,53 @@ prepare → status=applied code=OK，返回候选凭证：
 6. 前端配对向导
 
 粗估：新增 ~800–1200 行 Lua，改 ~600 行，**在瘦身完成前不建议开工**。
+
+---
+
+## 11. 瘦身账本（2026-12-03，按 LuaTools 口径）
+
+LuaTools 的计数口径 = **每个文件向上取整到 1KB + 1KB**（`tools/prep_burn.ps1` 已按此复算，
+与本机 11-12 的两次实测对得上）。调试档位已经是**无调试信息**（245K 就在基线上），
+这一档没有空间可挖；`仅行号` +65K、`仅变量名` +20.8K 都不用试。
+
+`prep_burn.ps1` 新增两个档：
+
+| 档 | 输出目录 | 排除 | 脚本区 | 余量 |
+|---|---|---|---|---|
+| `-Profile dev`（默认） | `build/lua_burn` | 无 | 245K | 11K |
+| `-Profile prod` | `build/lua_burn_prod` | `bus/mon.lua`(24K)、`lbsLoc2.lua`(4K) | 217K | 39K |
+| prod + `iot/vkbox.lua` | 同上 | 同上 | **229K** | **27K** |
+
+排除只作用于**烧录快照**，仓库文件一个不删；要嗅探就烧 dev 快照。
+
+| 文件 | 工具口径 | 说明 |
+|---|---|---|
+| `iot/iot.lua` | 57K | 老协议全在里面（hello/pull/topo/U4），按"只做新协议"重写后可省 ~25K |
+| `svc/cmd.lua` | 43K | R: 命令层，前端在用，不动 |
+| `bus/mon.lua` | 24K | 嗅探，prod 档排除 |
+| `cfg.lua` | 23K | 配置/紧凑行/分片，核心 |
+| `iot/vkbox.lua` | 12K | **新增**：$vkbox/v1 编解码（纯函数） |
+
+堆那边（307192 池）真正的减法只有一条：**iot.lua 重写后少加载老协议代码**。
+LuatOS 在 require 时把字节码装进 Lua 堆，所以脚本区省 25K ≈ 堆也省 25K
+（`test_codesize.lua` 量过：谁先 require 谁付全款）。
+
+### 11.1 已完成：`firmware/iot/vkbox.lua`（编解码，纯函数）
+
+| 能力 | 函数 | 备注 |
+|---|---|---|
+| 解析 config.apply | `parse_config_apply(body)` | **不 json.decode**：`find_array` + 逐对象迭代，一次只持有 ~200B |
+| 两种形状 | 节点级 `tsl.properties[]` / 网关级 `deviceTSL[]` | 字段别名都认（portName/serialPort、N/none） |
+| 折成轮询配置 | `to_poll(p, base)` | 直接给 `cfg.normalize_poll` 吃 |
+| 信封 | `envelope(op, ctx, payload)` | issuedAt/expiresAt 秒 |
+| config.report | `payload_config_report` | |
+| node.register | `payload_node_register` | 60 点实测 8.4KB 量级 |
+| telemetry | `telemetry(ctx, nodeKey, items)` | 没有 operation/requestId 的独立帧 |
+| 回执 | `result(ctx, r)` | appliedVersion/actualRevision |
+| topic | `topic(bindingId, ver, kind, extra)` | |
+| revision | `revision(rows)` | 5.1/5.3 都能跑的乘加哈希（不用 `~`） |
+
+单测 `tests/lua/test_vkbox.lua` 直接用真报文
+`docs/samples/config-apply-node60.json`（11042B）断言：60 行、地址 0..59、
+uint16、串口 9600/8/1/N、设备 addr=1、targetVersion=1/baseRevision=12/takeover=true，
+以及两种形状兼容。全仓 Lua 用例 **32/32 PASS**。

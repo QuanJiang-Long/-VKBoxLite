@@ -25,6 +25,13 @@
 #   1) 在仓库根跑:  powershell -ExecutionPolicy Bypass -File tools\prep_burn.ps1
 #   2) LuaTools 烧录时, 脚本目录选 build\lua_burn\ (不是 lua\)
 #
+# 两个档 (2026-12):
+#   -Profile dev  (默认) → build\lua_burn\       全量, 带嗅探(bus/mon, 24K)和 LBS(4K)
+#   -Profile prod        → build\lua_burn_prod\  生产档, 排除 bus\mon.lua + lbsLoc2.lua
+#   排除只作用于【烧录快照】, 仓库文件不删; 要嗅探就烧 dev 快照。
+#   追加排除用 -Exclude bus\mon.lua,lbsLoc2.lua (相对 firmware\ 的路径),
+#   这正是"删一个文件、读一次总数据量"的归因测量法。
+#
 # 安全性: 清"整行都是 -- 开头"的行(留成空行), `--[[ ... ]]` 块注释整块清空(保留
 #   块后同一行的代码), 行尾注释一律不动, 每行再剥掉行首空白。换行一个不删,
 #   所以行号与源文件完全一致。长字符串([[ 或 [=[ )里的缩进是数据, 检测到就
@@ -32,14 +39,37 @@
 
 param(
     [string]$Src = (Join-Path $PSScriptRoot '..\firmware'),
-    [string]$Dst = (Join-Path $PSScriptRoot '..\build\lua_burn')
+    [string]$Dst = '',
+    # dev = 全量(带嗅探/LBS, 调试用)；prod = 生产档, 默认排除 bus\mon.lua 和 lbsLoc2.lua
+    # 排除只影响【烧录快照】, 仓库文件一个不删 —— 要嗅探就烧 dev 快照。
+    [ValidateSet('dev', 'prod')]
+    [string]$Profile = 'dev',
+    # 追加排除(相对 firmware\ 的路径), 用来做"删一个文件量一次"的归因测量
+    [string[]]$Exclude = @()
 )
 
 $ErrorActionPreference = 'Stop'
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 $srcRoot = (Resolve-Path $Src).Path
+if (-not $Dst) {
+    $Dst = if ($Profile -eq 'prod') {
+        Join-Path $PSScriptRoot '..\build\lua_burn_prod'
+    } else {
+        Join-Path $PSScriptRoot '..\build\lua_burn'
+    }
+}
 if (Test-Path $Dst) { Remove-Item $Dst -Recurse -Force }
 New-Item -ItemType Directory -Path $Dst -Force | Out-Null
+
+# ---- 排除清单 ----
+# bus\mon.lua : 嗅探/推断, 24K。manual/platform 档全程走 pcall(require) 惰性加载,
+#               不在快照里只表现为"嗅探档不可用", 采集链路一行都不碰它。
+# lbsLoc2.lua : LBS 定位, 4K。iot 里所有用法都是 `if lbsLoc2 and ...`,
+#               缺文件时 sfa 打印 MISSING, locationWay 恒为 0。
+$excludeList = @()
+if ($Profile -eq 'prod') { $excludeList += @('bus\mon.lua', 'lbsLoc2.lua') }
+$excludeList += $Exclude
+$excludedFiles = New-Object System.Collections.ArrayList
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $utf8Bom = New-Object System.Text.UTF8Encoding($true)
@@ -50,6 +80,10 @@ $stripped = 0
 
 Get-ChildItem $Src -Recurse -Filter *.lua | ForEach-Object {
     $rel = $_.FullName.Substring($srcRoot.Length).TrimStart('\')
+    if ($excludeList -contains $rel) {
+        [void]$excludedFiles.Add(('{0} ({1} B)' -f $rel, $_.Length))
+        return
+    }
     $outFile = Join-Path $Dst $rel
     New-Item -ItemType Directory -Path (Split-Path $outFile) -Force | Out-Null
 
@@ -129,6 +163,11 @@ $toolTotal = $alignTotal + 1kb
 Write-Host ("source firmware/: {0,7} bytes ({1} KB)" -f $srcTotal, [math]::Round($srcTotal / 1kb, 1))
 Write-Host ("slim build    : {0,7} bytes ({1} KB)   {2} comment lines removed" -f $dstTotal, [math]::Round($dstTotal / 1kb, 1), $stripped)
 Write-Host ("LuaTools 口径 : {0,7} bytes ({1} KB) = 每文件取整到 1K + 1K" -f $toolTotal, [math]::Round($toolTotal / 1kb, 1))
+Write-Host ("profile       : {0}" -f $Profile)
+if ($excludedFiles.Count -gt 0) {
+    Write-Host "excluded      :"
+    foreach ($x in $excludedFiles) { Write-Host ("                - {0}" -f $x) }
+}
 Write-Host ("script area   :      262144 bytes (256 KB) max")
 if ($toolTotal -gt 262144) {
     Write-Host "!! slim set is STILL over the limit - cut real code" -ForegroundColor Red
@@ -143,12 +182,14 @@ Write-Host ("Burn from: {0}" -f (Resolve-Path $Dst).Path) -ForegroundColor Cyan
 # ---- 新鲜度戳 (2026-10): build\lua_burn\ 是【快照】, 改了源码不重跑就烧的是旧版。
 #   烧错过一次(烧了修 OOM 之前的版本, 设备照样崩), 所以在 build/ 下留一份戳:
 #   记录【本次生成时的 git HEAD + 源码大小 + 生成时间】。烧之前对着戳确认一下。
-$stamp = Join-Path (Split-Path $Dst -Parent) 'lua_burn.stamp.txt'
+$stamp = Join-Path (Split-Path $Dst -Parent) ((Split-Path $Dst -Leaf) + '.stamp.txt')
 $head = 'n/a'
 try { $head = (git rev-parse --short HEAD 2>$null) } catch { }
 $srcBytes = (Get-ChildItem $Src -Recurse -Filter *.lua | Measure-Object -Property Length -Sum).Sum
 @(
   "生成时间 : " + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+  "profile  : $Profile"
+  "排除     : " + $(if ($excludedFiles.Count -gt 0) { $excludedFiles -join '; ' } else { '(无)' })
   "git HEAD : $head"
   "源码大小 : $srcBytes 字节"
   "瘦身版   : $dstTotal 字节 (raw 相加, 【不是】工具的计数)"
