@@ -186,7 +186,10 @@ function M.switch_mode(mode, from_boot)
         --    写反的后果是 manual 收不到自己的 topic、platform 订不上平台 topic,
         --    两个模式一起废
         local slot = SLOT[mode]
-        if iot then pcall(iot.set_manual, mode == "manual") end
+        -- ⚠️ 2026-12: 第二个参数 mode 是给 iot 的【档位意图】。
+        --   只传 bool 不够: sniff 档也调 set_manual(false), 设备侧分不清
+        --   "要去平台" 还是 "只是把手动订阅清掉"。
+        if iot then pcall(iot.set_manual, mode == "manual", mode) end
         -- 34-fix: 模式对应的槽空着, 就不起轮询. 不起的好处:
         --   1) for 循环不会空跑 (空 regs 没活可干, 浪费串口/CPU)
         --   2) 看门狗不再被 "poll 起来了但 regs=0" 误判为"停滞"
@@ -320,7 +323,9 @@ function M.switch_mode(mode, from_boot)
         --     ② 上报 topic 错: profile() 走用户 pub_topic, sniff 的数据/建档
         --        报给用户自己的 broker, 平台那头看不到设备
         --   set_manual(false) 会断开重连换订阅清单, 必须在识别起来之前做
-        if iot then pcall(iot.set_manual, false) end
+        -- ⚠️ 2026-12: 传 mode="sniff" —— sniff 档【不连平台】(老协议已退役),
+        --   设备侧不能把它当成"切去 platform"
+        if iot then pcall(iot.set_manual, false, "sniff") end
         -- 2026-11: 有持久化参数时直接传给 mon.start, 跳过 auto_detect
         if mon.start(start_params) then
             -- 启动自动保存定时器 (B+C 策略) - 两种路径都要启动

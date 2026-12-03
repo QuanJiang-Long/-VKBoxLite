@@ -2179,39 +2179,66 @@ end
 -- client 不会自己重读一遍。不断开重连的话, 从拉取档切回手动档后设备还订着平台
 -- topic, 看起来像"手动配置没生效"。断开重连只是丢一次心跳周期, collector 的
 -- 数据和寄存器表不动
-function M.set_manual(on)
+-- mode 是【档位意图】(ctrl.switch_mode 传): manual / platform / sniff / idle。
+--   必传: sniff 档也调 set_manual(false), 只看 bool 分不清"要去平台"还是
+--   "只是把手动订阅清掉" —— 早先版本就是在这里把 sniff 误切成了平台链路。
+function M.set_manual(on, mode)
     on = on and true or false
+    if type(mode) ~= "string" then
+        mode = on and "manual" or "platform"
+    end
+    mode = mode:lower()
     -- ⚠️ 不再改 mqttcfg: platform 的凭证在 fskv 的 vb_bind, manual 的凭证在
     --   mqttcfg。老实现切 platform 时把 host/port 重置成平台默认值、normalize
     --   又清掉手动档的 user/pass —— 切回 manual 用户的 broker 就没了。
-    if on then S.lane_hint = "manual" else S.lane_hint = nil end
-    S.plat_pending = not on
+    if mode == "platform" then
+        S.lane_hint = nil          -- 等 ctrl 把 S.cur 改成 platform 再切腿
+        S.plat_pending = true      -- pull_start 借此认得出"这是去平台"
+    elseif mode == "manual" then
+        S.lane_hint = "manual"     -- 立刻生效, 不用等 S.cur
+        S.plat_pending = false
+    else                            -- sniff / idle: 不连平台
+        S.lane_hint = nil
+        S.plat_pending = false
+    end
     destroy_client()
     S.backoff = 1
     S.kick_flag = true
-    if not on then
+    if mode == "platform" then
         -- 进 platform: 先把旧 client 收掉(省 ~20KB), 链路由 lane_loop 起来
         collectgarbage("collect")
     else
-        -- 回 manual: 停掉新链路, 让老 task_main 接管
+        -- 回 manual/sniff: 停掉新链路, 让老 task_main 接管(manual)或不连(sniff)
         local lk = get_link()
         if lk then lk.stop() end
     end
-    log.info("iot", "lane manual ->", tostring(on))
+    log.info("iot", "lane -> " .. mode)
     return true
 end
 
 function M.pull_start()
     -- platform 档: 新协议不需要 hello/等待 configSnapshot。
     --   链路连上就会自动发 config.report, 平台按需下发 config.apply。
+    -- ⚠️ 判据用 plat_pending(ctrl 明确说了"要去 platform"), 不用 get_mode():
+    --   ctrl 调 pull_start 时 S.cur 还没改, get_mode() 还是旧档位。
     if S.plat_pending or lane() == "platform" then
         local lk = get_link()
         if not lk then return false, "vkboxlite_link 不可用" end
+        -- 落盘回调先装上再开链路: 开机这条路 pull_start 比 iot.start 早,
+        --   平台要是这会儿就下发 config.apply, 没回调会回 failed
+        if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
         lk.start()
         lk.request_report()
         S.pull.state = "done"
         S.pull.msg = "platform 档: 等待平台下发"
         S.pull.result = nil
+        return true
+    end
+    -- sniff/idle 档: 老平台的拉取协议已退役, 这里不连任何 broker。
+    --   (sniff 以前会向平台报拓扑, 现在没有等价协议 —— 保持"不连"最省事)
+    if lane() == "off" then
+        S.pull.state = "done"
+        S.pull.msg = "该档不连平台"
         return true
     end
     -- 已在拉取中就直接当成功: 调用方主要是 ctrl.switch_mode, 它不该因为
