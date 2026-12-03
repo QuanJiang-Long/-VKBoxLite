@@ -223,6 +223,24 @@ if ($estCompiled -gt 262144) {
 Write-Host ""
 Write-Host ("Burn from: {0}" -f (Resolve-Path $Dst).Path) -ForegroundColor Cyan
 
+# ---- 同步 LuaTools 工程清单 (2026-12-03) ----
+# LuaTools 把工程的【文件清单】存在 <LuaTools>\project\*.ini 里, 按目录分节,
+# 合并时按那份清单找文件 —— 它【不扫描目录】。所以快照一改(删文件/加文件/改名),
+#   ini 不同步就会出两种事:
+#     ① 清单里有快照已经删掉的文件 -> "合并失败: 文件 xxx 不存在"
+#     ② 快照里新加的文件清单里没有 -> 新模块【没烧进去】, 烧出来是旧版(不报错!)
+# prep_burn 每次都会重出快照, 所以顺手把清单同步了。
+$sync = Join-Path $PSScriptRoot 'sync_luatools_ini.ps1'
+if (Test-Path $sync) {
+    Write-Host ""
+    Write-Host "sync LuaTools 工程清单:" -ForegroundColor Cyan
+    try {
+        & $sync -Snapshot $Dst
+    } catch {
+        Write-Host ("  (同步失败: {0} —— 烧之前手动跑一次 tools\sync_luatools_ini.ps1)" -f $_.Exception.Message) -ForegroundColor Yellow
+    }
+}
+
 # ---- 新鲜度戳 (2026-10): build\lua_burn\ 是【快照】, 改了源码不重跑就烧的是旧版。
 #   烧错过一次(烧了修 OOM 之前的版本, 设备照样崩), 所以在 build/ 下留一份戳:
 #   记录【本次生成时的 git HEAD + 源码大小 + 生成时间】。烧之前对着戳确认一下。
