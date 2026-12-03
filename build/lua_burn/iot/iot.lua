@@ -36,6 +36,21 @@ local cfgstore = require "cfg"
 
 
 
+local link_mod, link_tried = nil, false
+local function get_link()
+if not link_tried then
+link_tried = true
+local ok, m = pcall(require, "iot/vkboxlite_link")
+link_mod = ok and m or nil
+if not link_mod then log.warn("iot", "vkboxlite_link 加载失败") end
+end
+return link_mod
+end
+local function get_codec() return util.try("iot/vkboxlite") end
+
+
+
+
 
 local mon_mod
 local mon_tried = false
@@ -68,25 +83,6 @@ end
 
 local MqttUtil = require "util/mqtt_util"
 
-
-
-
-local topo = require "iot/topo"
-
-
-
-
-
-
-
-local pullcfg_mod
-local function get_pullcfg()
-if pullcfg_mod == nil then
-local ok, p = pcall(require, "iot/pullcfg")
-pullcfg_mod = (ok and p) or false
-end
-return pullcfg_mod or nil
-end
 
 
 
@@ -165,11 +161,27 @@ local M = {}
 
 
 
+
+
 function M.pullcfg_loaded()
-return pullcfg_mod ~= nil and pullcfg_mod ~= false
+return false
 end
 
 local S = {}
+
+
+
+
+
+local function lane()
+if S.lane_hint then return S.lane_hint end
+local m = get_mode()
+if m == "platform" or m == "pollpull" then return "platform" end
+if m == "manual" then
+return mqttcfg.load().manual_on and "manual" or "off"
+end
+return "off"
+end
 
 
 
@@ -466,6 +478,32 @@ M._test_split_points = split_points
 
 
 
+
+
+
+
+
+
+
+
+
+local U4_BUF_SIZE = 64     -- U4 分包上限
+local SLAVE_BUF_SIZE = 4   -- 最多 4 个从机
+
+local SHARED_BUF = {
+
+u4_items = {},        -- 64 槽（U4 分包）
+u4_by_slave = {},     -- 4 槽（从机分组）
+}
+
+
+for i = 1, U4_BUF_SIZE do
+SHARED_BUF.u4_items[i] = nil
+end
+for i = 1, SLAVE_BUF_SIZE do
+SHARED_BUF.u4_by_slave[i] = nil
+end
+
 local function build_items()
 
 
@@ -591,6 +629,129 @@ end
 end
 end
 return items
+end
+
+
+
+
+local function build_platform_items()
+pcall(collector.trim_cache)
+local items = {}
+local now = os.time()
+for k, d in pairs(collector.get_all_latest()) do
+local v = d.value
+if type(v) == "number" then
+items[#items + 1] = {
+id = k, value = v,
+sampledAt = (tonumber(d.ts) or now) * 1000,
+}
+end
+end
+return items
+end
+
+local function platform_publish()
+local lk = get_link()
+if not lk or not lk.is_connected() then return false, "未连接" end
+local items = build_platform_items()
+if #items == 0 then return true, "no data" end
+local ok, err = lk.publish_telemetry(items)
+if ok then
+S.published = (S.published or 0) + 1
+S.last_pub = os.time()
+S.dirty = false
+S.last_err = nil
+pubsched.sent("prop")
+else
+S.failed = (S.failed or 0) + 1
+S.last_err = tostring(err)
+end
+return ok, err
+end
+
+
+
+
+local function platform_on_apply(parsed)
+if type(parsed) ~= "table" or not parsed.props or #parsed.props == 0 then
+return false, "empty config"
+end
+local pm = get_poll()
+if pm and pm.is_running() then pcall(pm.stop) end
+collectgarbage("collect")
+collectgarbage("collect")
+local codec = get_codec()
+if not codec then return false, "vkboxlite 编解码不可用" end
+local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
+local pc = codec.to_poll(parsed, base)
+local okcmd, cmdmod = pcall(require, "svc/cmd")
+if not okcmd or not cmdmod or not cmdmod.commit_config then
+return false, "svc/cmd 不可用: " .. tostring(cmdmod)
+end
+local ok, err = cmdmod.commit_config(pc)
+if not ok then return false, tostring(err) end
+
+
+local rev = tonumber(parsed.baseRevision) or 0
+return true, nil, rev
+end
+
+
+local function platform_tick()
+local lk = get_link()
+if not lk then return end
+if not lk.is_connected() then
+S.plat_conn = false
+return
+end
+local c = mqttcfg.load()
+if not S.plat_conn then
+S.plat_conn = true
+S.last_pub = 0          -- 连上先发一份, 不用等 60s 闸门
+pubsched.changed("prop")
+end
+if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
+platform_publish()
+end
+end
+
+
+
+local task_main   -- 前向声明: 真正实现在下面(老 manual 逻辑)
+local function lane_loop()
+while S.want_run do
+local ln = lane()
+if ln == "platform" then
+local lk = get_link()
+if lk then
+if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
+if not lk.is_running() then lk.start() end
+while S.want_run and lane() == "platform" do
+local ok, err = pcall(platform_tick)
+if not ok then
+log.warn("iot", "platform tick error: " .. tostring(err))
+collectgarbage("collect")
+end
+if sys then sys.wait(1000) else break end
+end
+if lane() ~= "platform" then lk.stop() end
+elseif sys then
+sys.wait(2000)
+end
+elseif ln == "manual" then
+local ok, err = pcall(task_main)
+if not ok then
+log.warn("iot", "task_main error, restart: " .. tostring(err))
+pcall(collector.trim_cache)
+local mredo = monmod(false)
+if mredo then pcall(mredo.trim_reqs) end
+collectgarbage("collect")
+end
+if sys then sys.wait(1000) end
+elseif sys then
+sys.wait(1000)
+end
+end
 end
 
 
@@ -799,327 +960,6 @@ end
 
 
 
-local PARITY_LETTER = { [0] = "N", [1] = "E", [2] = "O" }
-
-
-
-local function serial_json(c)
-c = c or {}
-return string.format('{"port":"/dev/ttyS1","baudRate":%d,"dataBits":%d,"stopBits":%d,"parity":%s}',
-c.baud or cfg.BAUD, c.databits or cfg.DATABITS,
-c.stopbits or cfg.STOPBITS, MqttUtil.jstr(PARITY_LETTER[c.parity or cfg.PARITY] or "N"))
-end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local MAX_PROPS = 128
-
-
-
-
-
-
-local TOPO_BATCH_SIZE = 20
-
-
-
-
-
-local TOPO_BUF_SIZE = 128  -- 最大属性数（与 MAX_INFER_ROWS 对齐）
-local U4_BUF_SIZE = 64     -- U4 分包上限
-local SLAVE_BUF_SIZE = 4   -- 最多 4 个从机
-
-local SHARED_BUF = {
-
-topo_parts = {},      -- 128 槽（property 片段）
-topo_prop_ids = {},   -- 128 槽（属性 ID）
-
-
-u4_items = {},        -- 64 槽（U4 分包）
-u4_by_slave = {},     -- 4 槽（从机分组）
-}
-
-
-for i = 1, TOPO_BUF_SIZE do
-SHARED_BUF.topo_parts[i] = nil
-SHARED_BUF.topo_prop_ids[i] = nil
-end
-for i = 1, U4_BUF_SIZE do
-SHARED_BUF.u4_items[i] = nil
-end
-for i = 1, SLAVE_BUF_SIZE do
-SHARED_BUF.u4_by_slave[i] = nil
-end
-
-
-
-
-
-
-
-local function prop_id_name(r)
-local id
-if r.pid and r.pid ~= "" then
-id = r.pid
-elseif r.name and r.name ~= "" and not r.name:match("^r%d+$") then
-id = r.alias or r.name
-else
-id = "reg" .. tostring(r.addr or "")
-end
-local nm = (r.pname and r.pname ~= "" and r.pname) or r.alias or id
-return id, nm
-end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function build_topo(only_ids, max_props, skip_ids)
-local mode = get_mode()
-
-local parts = SHARED_BUF.topo_parts
-local prop_ids = SHARED_BUF.topo_prop_ids
-
-for i = 1, #parts do parts[i] = nil end
-for i = 1, #prop_ids do prop_ids[i] = nil end
-
-local pos = {}
-if mode == "sniff" then
-
-local mon = monmod(true)
-
-
-local smap = cfgstore.alias_map()
-
-local groups, gorder = {}, {}
-local function group_of(slave)
-local g = groups[slave]
-if not g then
-g = { addrs = {}, props = {} }
-groups[slave] = g
-gorder[#gorder + 1] = slave
-end
-return g
-end
-
-for _, r in ipairs((mon.infer() or {}).regs or {}) do
-local g = group_of(r.slave)
-
-local id, nm
-if r.id and r.id ~= "" then
-id = r.id
-nm = (r.name and r.name ~= "") and r.name or id
-else
-local sa = smap["reg" .. tostring(r.addr or "")]
-if sa then
-id = (sa.id ~= "" and sa.id) or ("reg" .. tostring(r.addr or ""))
-nm = (sa.name ~= "" and sa.name) or id
-else
-id = "reg" .. tostring(r.addr or "")
-nm = id
-end
-end
-
-
-
-
-
-
-
-
-
-
-
-if only_ids and not only_ids[id] then
-
-elseif skip_ids and skip_ids[id] then
-
-elseif max_props and #prop_ids >= max_props then
-
-else
-g.addrs[#g.addrs + 1] = r.addr
-g.props[#g.props + 1] = topo.prop(id, nm, "uint16", r.slave, r.addr, 1)
-prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 记录属性 ID
-pos[r.addr] = #prop_ids  -- V2: 记录位置
-end
-end
-
-local pc = cfgstore.load_pull()
-for _, r in ipairs((pc and pc.regs) or {}) do
-local g = group_of(pc.slave)
-local id, nm = prop_id_name(r)
-local prop = topo.prop(id, nm, r.dtype or "uint16", pc.slave, r.addr, r.count or 1)
-
-local hit = pos[r.addr] or 0
-if hit > 0 then
-
-
-if only_ids and not only_ids[id] then
-
-elseif skip_ids and skip_ids[id] then
-
-elseif max_props and #prop_ids >= max_props then
-
-else
-g.props[hit] = prop
-prop_ids[hit] = id  -- V2: 用 pos 定位，覆盖正确的 ID
-end
-else
-
-
-if only_ids and not only_ids[id] then
-
-elseif skip_ids and skip_ids[id] then
-
-elseif max_props and #prop_ids >= max_props then
-
-else
-g.addrs[#g.addrs + 1] = r.addr
-g.props[#g.props + 1] = prop
-prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 新增 ID
-end
-end
-end
-local st = mon.status()
-local d = st.detected
-local ser = {
-baud = (d and d.baud) or st.baud,
-databits = (d and d.databits) or 8,
-stopbits = (d and d.stopbits) or 1,
-parity = (d and d.parity) or 0,
-}
-table.sort(gorder)
-for i, s in ipairs(gorder) do
-local g = groups[s]
-local props = g.props
-if #props > MAX_PROPS then
-local cut = {}
-for j = 1, MAX_PROPS do cut[j] = props[j] end
-props = cut
-end
-topo.node_parts(parts, i, s, serial_json(ser), "sniff_s" .. s, props)
-end
-return parts, prop_ids, "还没识别到在线的从机"
-end
-
-local c = active_cfg()
-if not (c and c.regs and #c.regs > 0) then
-return nil, nil, "没有可用的寄存器表"
-end
-local props = {}
-for _, r in ipairs(c.regs) do
-if #props >= MAX_PROPS then break end
-local id, nm = prop_id_name(r)
-
-
-if only_ids and not only_ids[id] then
-
-elseif skip_ids and skip_ids[id] then
-
-else
-props[#props + 1] = topo.prop(id, nm, r.dtype or "uint16", c.slave, r.addr, r.count or 1)
-prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 记录属性 ID
-end
-end
-topo.node_parts(parts, 1, c.slave, serial_json(c), "sniff_s" .. c.slave, props)
-return parts, prop_ids
-end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function topo_sig(only_ids)
-
-
-
-
-
-pcall(collector.trim_cache)
-local mtr = monmod(false)          -- manual/platform 档没有 mon 的请求缓存可清
-if mtr then pcall(mtr.trim_reqs) end
-collectgarbage("collect")
-collectgarbage("collect")
-reclaim_if_high()
-local parts, prop_ids = build_topo(only_ids)
-if not parts then return nil end
-return topo.sig(parts), parts, prop_ids
-end
-
-
-
-
-
-
-
-
-
-
 
 local function fw_num()
 local v = _G.VERSION or ""
@@ -1185,63 +1025,6 @@ end
 p[#p + 1] = string.format('"ts":%s', MqttUtil.ms_of(os.time()))
 return pub(string.format(cfg.PLATFORM_INFO_TOPIC, did), "{" .. table.concat(p, ",") .. "}", 1)
 end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function send_topo(parts_in, empty)
-local did = cur_did()
-if not did then return false, "无 SN" end
-
-
-if pub_blocked() then return false, "识别未完成" end
-local parts = parts_in
-if not parts and not empty then
-local p, err = build_topo()
-if not p then return false, err end
-parts = p
-end
-local b = {
-'{"vendor":', MqttUtil.jstr("VKBox"),
-',"model":', MqttUtil.jstr(cfg.PLATFORM_MODEL),
-',"fwVersion":', MqttUtil.jstr(_G.VERSION or "0.0.0"),
-
-
-
-
-',"ts":"', MqttUtil.ms_of(os.time()), '"',
-',"nodes":[',
-}
-if parts then
-for i = 1, #parts do b[#b + 1] = parts[i] end
-end
-b[#b + 1] = ']}'
-local body = table.concat(b)
-return pub(string.format(cfg.PLATFORM_INFO_TOPIC, did), body, 1)
-end
-
-
-
-
-
-
-
-
-
-
-
 
 local function meta_sig()
 local lbs_lat = S.lbs and S.lbs.lat or 0
@@ -1371,18 +1154,6 @@ end
 
 
 
-local function func_reply(rs)
-if not rs or #rs == 0 then return false end
-local did = cur_did()
-if not did then return false end
-local ok, e = pub(string.format(cfg.PLATFORM_FPOST_TOPIC, did),
-items_json(rs, nil), 1)
-if not ok then
-log.warn("iot", "func reply fail:", tostring(e))
-return false
-end
-return true
-end
 
 
 
@@ -1391,33 +1162,6 @@ end
 
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-local function node_invoke_topics(did)
-local topics = {}
-
-topics[1] = string.format(cfg.PLATFORM_FUNC_NODE_TOPIC, did) .. "-1"
-return topics
-end
 
 local function build_subs()
 local subs = {}
@@ -1429,44 +1173,9 @@ end
 subs[#subs + 1] = t
 end
 if get_mode() == "idle" then return subs end
-local did = S.device_id
-if not did or did == "" then return subs end
-
-if not mqttcfg.load().manual_on then
-add(string.format(cfg.PLATFORM_GET_TOPIC, did))
-
-
-add(string.format(cfg.PLATFORM_FUNC_TOPIC, did))
-for _, t in ipairs(node_invoke_topics(did)) do
-add(t)
-end
-add(string.format(cfg.PLATFORM_PSET_TOPIC, did))
-add(string.format(cfg.PLATFORM_PGET_TOPIC, did))
-end
 add(S.sub)
 return subs
 end
-
-
-
-local function should_pub_platform()
-if get_mode() == "idle" then return false end
-if mqttcfg.load().manual_on then return false end
-return true
-end
-
-
-
-
-
-local function should_pub_topo()
-return get_mode() == "sniff"
-end
-
-
-
-
-
 
 local function should_pub_meta()
 local m = get_mode()
@@ -1520,7 +1229,12 @@ end
 log.info("iot", string.format("conack ok, subscribed=%s, topics=[%s]",
 tostring(S.subscribed), table.concat(subs, " ")))
 elseif event == "recv" then
-S.recv_pending = { topic = data, payload = payload }
+
+
+
+
+S.rx_frames = (S.rx_frames or 0) + 1
+S.rx_last_topic = tostring(data)
 elseif event == "disconnect" or event == "error" then
 S.connected = false
 S.subscribed = false
@@ -1661,211 +1375,18 @@ waited = waited + 200
 end
 end
 
-local function downlink_write(items)
-local ok, poll = pcall(require, "bus/poll")
-if not ok or not poll then
-log.error("iot", "downlink write: bus/poll 不可用")
-return 0, 0
-end
+local function reply_config()
 
 
-
-local c = active_cfg()
-local regs = (c and c.regs) or {}
-
-local dslave = (c and c.slave) or cfg.SLAVE_ADDR
-local function resolve_addr(k)
-if not k then return nil end
-if type(k) ~= "string" then
-
-if type(k) == "number" then return math.floor(k) end
-return nil
-end
-for _, r in ipairs(regs) do
-if r.name == k or r.alias == k then return r.addr end
-end
-local lk = k:lower()
-for _, r in ipairs(regs) do
-if r.name:lower() == lk or (r.alias and r.alias:lower() == lk) then return r.addr end
-end
-return nil
-end
-
-local function dnum(v)
-if v == nil then return nil end
-local n = tonumber(v)
-return n
-end
-
-
-local results = {}
-local nok, nfail = 0, 0
-for _, it in ipairs(items) do
-local dkey = it.id or it.name or it.key or it.regName or it.reg_name
-local addr = dnum(it.addr or it.address or it.reg or it.register or it.offset)
-if not addr then addr = resolve_addr(dkey) end
-local slave = dnum(it.slave or it.dev or it.device or it.slaveId or it.slave_id)
-if not slave then slave = dslave end
-
-
-local rid = dkey
-if type(rid) ~= "string" or rid == "" then rid = "r" .. tostring(addr or 0) end
-if it.values and type(it.values) == "table" and addr then
-local vals = {}
-for _, v in ipairs(it.values) do
-local n = dnum(v)
-if not n then n = 0 end
-vals[#vals + 1] = n
-end
-local okw = poll.enqueue_write({ slave = slave, addr = addr, values = vals })
-if okw then nok = nok + 1 else nfail = nfail + 1 end
-results[#results + 1] = { id = rid, value = okw and #vals or nil }
-elseif addr then
-local v = dnum(it.value or it.val or it.data)
-if v then
-local okw = poll.enqueue_write({ slave = slave, addr = addr, value = v })
-if okw then nok = nok + 1 else nfail = nfail + 1 end
-results[#results + 1] = { id = rid, value = okw and v or nil }
-else
-nfail = nfail + 1
-results[#results + 1] = { id = rid, value = nil }
-log.warn("iot", "write item bad value:", tostring(dkey))
-end
-else
-nfail = nfail + 1
-results[#results + 1] = { id = rid, value = nil }
-log.warn("iot", "write item unresolvable:", tostring(dkey))
-end
-end
-
-
-
-
-log.info("iot", string.format("downlink write: queued=%d rejected=%d", nok, nfail))
-return results
-end
-
-
-
-
-
-
-local function claim_ok(topic)
-if type(topic) ~= "string" then return true end
-if topic:sub(1, 11) ~= "/sys/thing/" then return true end
-local did = cur_did()
-if not did then return true end
-local last = topic:match("([^/]+)$")
-if not last then return false end
-if last == did then return true end
-
-return last:sub(1, #did + 1) == (did .. "-")
-end
-
-
-
-
-local function pulling()
-local st = S.pull.state
-return st == "connecting" or st == "helloing" or st == "waiting"
-end
-
-
-
-
-
-
-
-
-
-
-
-local function auto_apply(r)
-if not r or not r.poll then return false, "无可应用的配置" end
-local n, nerr = cfgstore.normalize_poll(r.poll)
-if not n then return false, "配置不合法: " .. tostring(nerr) end
-
-
-
-local base = cfgstore.load_pull()
-n.interval_ms = base.interval_ms
-n.timeout_ms = base.timeout_ms
-
-local before = { slave = base.slave, baud = base.baud, regs = #(base.regs or {}) }
-
-
-
-
-
-local nr, nerr = cfgstore.normalize_poll(n, true)
-if not nr then return false, "配置非法: " .. tostring(nerr) end
-n = nr
-local ok, serr = cfgstore.save_pull_norm(n)
-if not ok then return false, "落盘失败: " .. tostring(serr) end
-
-local pe = get_poll()
-if pe then
-
-
-
-if poll_slot() == "pull" then
-
-
-if pe.needs_restart(n) then
-if pe.is_running() then
-pe.stop()
-pe.apply_cfg(n)
-pe.start("pull")
-else
-
-
-
-pe.apply_cfg(n)
-pe.start("pull")
-end
-else
-pe.apply_cfg(n)
-
-
-
-if not pe.is_running() then pe.start("pull") end
-end
-end
-end
-
-S.autosaved = true
-S.autosave_at = os.time()
-S.autosave_regs = #n.regs
-log.info("iot", string.format(
-"pullcfg 自动保存并生效: 寄存器 %d->%d, slave %d->%d, baud %d->%d, msgId=%s",
-before.regs, #n.regs, before.slave or 0, n.slave or 0,
-before.baud or 0, n.baud or 0, tostring(S.pull.msg_id)))
+if lane() == "platform" then
+local lk = get_link()
+if lk then lk.request_report() end
 return true
 end
 
 
 
 
-
-
-local function reply_config()
-local p = S.pull
-if p.replied then return true end
-if not p.msg_id or p.msg_id == "" then return true end
-if not S.connected or not S.client then return false, "MQTT 未连接" end
-local did = cur_did()
-if not did then return false, "无 SN" end
-local topic = string.format(cfg.PLATFORM_REPLY_TOPIC, did)
-
-
-local body = string.format(
-'{"msgId":%s,"code":200,"message":%s,"status":"ok","appliedTs":%d}',
-MqttUtil.jstr(p.msg_id), MqttUtil.jstr(p.msg ~= "" and p.msg or "config applied"), os.time())
-log.info("iot", "config/reply " .. topic .. " " .. body)
-local ok, err = pub(topic, body, 1)
-if not ok then return false, err end
-p.replied = true
-S.replied = S.replied + 1
 return true
 end
 M.reply_config = reply_config
@@ -1873,138 +1394,10 @@ M.reply_config = reply_config
 
 
 
-local function recv_push(t, payload)
-local pc = get_pullcfg()
-if not pc then
-S.push_err = "pullcfg 未加载(该档位不应收到配置推送)"
-log.warn("iot", "push ignored: pullcfg not loaded")
+
+function M.pulling()
 return false
 end
-local r, err = pc.parse_snap(t, t.configSnapshot)
-if not r then
-S.push_err = tostring(err)
-
-
-log.warn("iot", "push parse fail: " .. tostring(err) .. " body=" .. tostring(payload))
-return false
-end
-S.push_err = nil
-
-
-if r.empty then
-S.pull.state = "done"
-S.pull.src = "push"
-S.pull.seen = os.time()
-S.pull.msg = "平台未下发配置，本地嗅探自建生效"
-S.pull.result = nil
-S.pull.msg_id = r.msg_id
-S.pull.replied = false
-pcall(reply_config)
-S.push_n = S.push_n + 1
-log.info("iot", "push recv empty snapshot, 平台无配置, msgId=" .. r.msg_id)
-return true
-end
-S.pull.state = "done"
-S.pull.src = "push"
-S.pull.seen = os.time()
-S.pull.msg = "平台重新下发"
-S.pull.result = r
-S.pull.msg_id = r.msg_id
-S.pull.replied = false
-
-
-local aok, aerr = auto_apply(r)
-if aok then
-S.pull.msg = "平台配置已自动保存生效"
-pcall(reply_config)
-S.push_n = S.push_n + 1
-log.info("iot", string.format("push recv msgId=%s regs=%d skipped=%d (已自动保存)",
-r.msg_id, #(r.poll.regs or {}), #(r.skipped or {})))
-else
-S.push_err = "自动保存失败: " .. tostring(aerr)
-S.push_n = S.push_n + 1
-log.warn("iot", string.format("push recv msgId=%s 但自动保存失败: %s", r.msg_id, tostring(aerr)))
-end
-return aok
-end
-
-
-local function handle_downlink(topic, payload)
-if not claim_ok(topic) then
-log.info("iot", "downlink dropped, not ours: " .. tostring(topic))
-return
-end
-
-
-
-
-if type(topic) == "string" and topic:find("/gw/config/get/", 1, true) then
-if S.pull.state == "waiting" then
-log.info("iot", string.format("pullcfg recv topic=%s len=%d body=%s",
-topic, #tostring(payload), tostring(payload)))
-S.pull_payload = payload
-return
-end
-log.info("iot", "downlink on get topic, pull idle -> parse as cmd")
-end
-if not json then return end
-local ok, t = pcall(json.decode, payload)
-if not ok or type(t) ~= "table" then return end
-
-
-
-if type(t.configSnapshot) == "table" then
-if pulling() then
-
-
-
-
-S.pull_payload = payload
-log.info("iot", string.format("push during handshake(%s), parked len=%d",
-S.pull.state, #tostring(payload)))
-return
-end
-recv_push(t, payload)
-return
-end
-local cmd = t.cmd and t.cmd:upper() or nil
-if cmd == "REPORT" or cmd == "READALL" then
-S.dirty = true
-pubsched.changed("prop")   -- 12-fix-4: 平台点名要数据 → 置脏(节奏仍走闸门)
-return
-end
-
-
-
-if cmd == "WRITE" and type(t.items) == "table" then
-func_reply(downlink_write(t.items))
-return
-end
-if t[1] and type(t[1]) == "table" then
-func_reply(downlink_write(t))
-return
-end
-if t.items and type(t.items) == "table" then
-func_reply(downlink_write(t.items))
-return
-end
-if t.value or t.values or t.val or t.data then
-func_reply(downlink_write({ t }))
-return
-end
-
-
-log.warn("iot", "downlink unrecognized, no action: " .. tostring(payload))
-end
-
-
-
-local function pull_active() return pulling() end
-
-
-
-
-function M.pulling() return pulling() end
 
 
 
@@ -2017,88 +1410,96 @@ function M.pulling() return pulling() end
 
 
 
-function M.set_manual(on)
+
+
+
+function M.set_manual(on, mode)
 on = on and true or false
-local c = mqttcfg.load()
-
-if not not c.manual_on == on then return false end
-c.manual_on = on
-if on then
-
-
-local ok, err = mqttcfg.save(c)
-if not ok then return false, err end
-else
+if type(mode) ~= "string" then
+mode = on and "manual" or "platform"
+end
+mode = mode:lower()
 
 
 
-
-
-
-local d = mqttcfg.default
-local ok, err = mqttcfg.save({
-host = d.host, port = d.port, ssl = d.ssl,
-manual_on = false,
-auto = { pass = c.auto and c.auto.pass or "" },
-})
-if not ok then return false, err end
+if mode == "platform" then
+S.lane_hint = nil          -- 等 ctrl 把 S.cur 改成 platform 再切腿
+S.plat_pending = true      -- pull_start 借此认得出"这是去平台"
+elseif mode == "manual" then
+S.lane_hint = "manual"     -- 立刻生效, 不用等 S.cur
+S.plat_pending = false
+else                            -- sniff / idle: 不连平台
+S.lane_hint = nil
+S.plat_pending = false
 end
 destroy_client()
-M.kick()
-log.info("iot", "mqtt manual_on ->", tostring(on))
+S.backoff = 1
+S.kick_flag = true
+if mode == "platform" then
+
+collectgarbage("collect")
+else
+
+local lk = get_link()
+if lk then lk.stop() end
+end
+log.info("iot", "lane -> " .. mode)
 return true
 end
 
 function M.pull_start()
 
 
-if pull_active() then return true end
-if not get_topic() then return false, "无 SN" end
-local c = mqttcfg.load()
-if not c.host or c.host == "" then return false, "请先配置 MQTT 服务器地址" end
-if not c.port or c.port < 1 or c.port > 65535 then return false, "请先配置 MQTT 端口" end
-S.pull = {
-state = "connecting", msg = "", result = nil,
-deadline = os.time() + math.floor(cfg.PULL_CONNECT_MS / 1000),
-msg_id = nil, replied = false,
 
 
+if S.plat_pending or lane() == "platform" then
+local lk = get_link()
+if not lk then return false, "vkboxlite_link 不可用" end
 
-hello_try = 0,
-}
 
-if not S.connected then M.kick() end
+if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
+lk.start()
+lk.request_report()
+S.pull.state = "done"
+S.pull.msg = "platform 档: 等待平台下发"
+S.pull.result = nil
 return true
 end
 
+
+
+
+
+S.pull.state = "done"
+S.pull.msg = "该档不拉平台配置"
+return false, "该档不拉平台配置(旧协议已退役)"
+end
+
 function M.pull_status()
-local p = S.pull
-local r = { state = p.state, msg = p.msg }
-if p.result then
-r.poll = p.result.poll
-r.skipped = p.result.skipped
-r.renamed = p.result.renamed
-
-
-local prof = mqttcfg.profile(device_id())
-r.mqtt = {
-pub = prof and prof.pub, sub = prof and prof.sub,
+if lane() == "platform" then
+local lk = get_link()
+local st = lk and lk.status() or {}
+return {
+state = st.connected and "done" or "connecting",
+msg = st.connected and "已连接平台，等待下发" or "连接平台中",
+src = "platform",
+replied = st.applied or 0,
+push_n = st.applied or 0,
+mqtt = { pub = st.host, sub = st.port },
 }
 end
 
-r.msg_id = p.msg_id
-r.replied = p.replied
 
-
-r.src = p.src or "pull"
-r.seen = p.seen
-r.autosaved = S.autosaved
-r.autosave_at = S.autosave_at
-r.autosave_regs = S.autosave_regs
-r.push_n = S.push_n
-r.push_err = S.push_err
-return r
+return {
+state = "idle",
+msg = "该档不连平台",
+src = "none",
+replied = 0,
+push_n = 0,
+}
 end
+
+
 
 
 
@@ -2132,24 +1533,6 @@ if dv == "" then dv = "unknown" end
 
 
 local hello_nodes = nil
-local hello_prop_ids = nil
-if m == "sniff" then
-
-
-local parts, pids = build_topo(nil, TOPO_BATCH_SIZE)  -- 最多 TOPO_BATCH_SIZE 个 property
-if parts and pids and #pids > 0 then
-hello_nodes = parts
-hello_prop_ids = pids
-end
-end
-
-
-
-
-
-if m == "sniff" and not hello_nodes then
-return false, "sniff 档等待寄存器推断完成"
-end
 local body_parts = {
 '{"vendor":', MqttUtil.jstr(cfg.PLATFORM_VENDOR),
 ',"model":', MqttUtil.jstr(cfg.PLATFORM_MODEL),
@@ -2168,27 +1551,18 @@ body_parts[#body_parts + 1] = ']'
 end
 body_parts[#body_parts + 1] = '}'
 local body = table.concat(body_parts)
-log.info("iot", string.format("pullcfg hello topic=%s sn=%s imei=%s mode=%s body=%s",
+log.info("iot", string.format("hello topic=%s sn=%s imei=%s mode=%s body=%s",
 topic, did, MqttUtil.imei(mobile), onboard, body))
-
-
 local ok, err = pub(topic, body, 1)
 if not ok then return false, err end
 
 
+
 S.hello_at = os.time()
 
-if hello_prop_ids then
-S.topo_sent_props = S.topo_sent_props or {}
 
 
 
-S.topo_ack_props = S.topo_ack_props or {}
-for _, id in ipairs(hello_prop_ids) do
-S.topo_sent_props[id] = true
-S.topo_ack_props[id] = true
-end
-end
 return true, onboard
 end
 
@@ -2198,132 +1572,21 @@ end
 
 
 function M.hello()
+if lane() == "platform" then
+
+local lk = get_link()
+if not lk then return false, "vkboxlite_link 不可用" end
+local c = active_cfg()
+local rows = c and c.regs or {}
+local codec = get_codec()
+local rev = codec and codec.revision(rows) or ""
+local ok, err = lk.publish_node_register(rows, rev)
+lk.request_report()
+return ok, err
+end
 if not S.client or not S.connected then return false, "未连接" end
 return send_hello()
 end
-
-local function pull_finish(state, msg, result)
-S.pull.state = state
-S.pull.msg = msg
-S.pull.result = result
-
-if state == "done" then
-S.push_err = nil
-end
-log.info("iot", "pullcfg", state, msg)
-end
-
-local function pull_step()
-local p = S.pull
-if p.state == "connecting" then
-
-
-if S.connected then
-
-
-
-p.deadline = 0
-p.hello_try = 0
-p.state = "helloing"
-elseif os.time() >= p.deadline then
-local why = S.reject_reason or S.last_err or "超时"
-pull_finish("fail", "MQTT 连接失败: " .. tostring(why))
-end
-elseif p.state == "helloing" then
-
-
-
-
-
-
-
-if not S.client or not S.connected then
-p.state = "connecting"
-p.deadline = os.time() + math.floor(cfg.PULL_CONNECT_MS / 1000)
-return
-end
-
-if p.deadline > os.time() then return end
-
-
-
-
-
-local ok, res = send_hello()
-if not ok then
-
-
-
-p.hello_try = (p.hello_try or 0) + 1
-local bo = cfg.HELLO_BACKOFF_S[p.hello_try]
-if not bo then
-return pull_finish("fail", "hello 发送失败: " .. tostring(res))
-end
-p.deadline = os.time() + bo
-log.warn("iot", string.format("hello 发送失败(%d/3), %ds 后重发: %s",
-p.hello_try, bo, tostring(res)))
-return
-end
-p.hello_try = 0
-
-
-
-
-if res == "sniff" then
-return pull_finish("done", "sniff 模式平台不下发配置，寄存器表用本地嗅探结果")
-end
-p.state = "waiting"
-p.deadline = os.time() + math.floor(cfg.PULL_TIMEOUT_MS / 1000)
-elseif p.state == "waiting" then
-if S.pull_payload then
-local payload = S.pull_payload
-S.pull_payload = nil
-local pc = get_pullcfg()
-if not pc then
-return pull_finish("fail", "pullcfg 未加载")
-end
-local r, err = pc.parse(payload)
-if not r then
-log.warn("iot", "pull parse fail: " .. tostring(err) .. " body=" .. tostring(payload))
-return pull_finish("fail", tostring(err))
-end
-p.src = "pull"
-p.seen = os.time()
-p.msg_id = r.msg_id
-p.replied = false
-
-
-if r.empty then
-p.result = nil
-p.msg = "平台未下发配置，本地嗅探自建生效"
-pcall(reply_config)
-return pull_finish("done", p.msg)
-end
-
-
-
-
-
-
-
-local aok, aerr = auto_apply(r)
-if not aok then
-return pull_finish("apply_fail", "拉取成功但配置不适用: " .. tostring(aerr))
-end
-
-pcall(reply_config)
-return pull_finish("done", "已自动保存生效" .. (#r.skipped > 0 and ("，忽略 " .. #r.skipped .. " 条") or ""), r)
-end
-if os.time() >= p.deadline then pull_finish("fail", "平台未下发配置(超时)") end
-end
-end
-
-
-
-
-
-
-
 
 local function subs_same(a, b)
 if not a or not b or #a ~= #b then return false end
@@ -2345,9 +1608,9 @@ M.kick()
 log.info("iot", "subs changed by mode, reconnect: [" .. table.concat(want, " ") .. "]")
 end
 
-local function task_main()
+function task_main()
 S.want_run = true
-while S.want_run do
+while S.want_run and lane() == "manual" do
 
 
 
@@ -2363,7 +1626,6 @@ if miw and miw.infer_watch() and miw.take_infer_dirty() then
 local push = _G.cmd_push_infer
 if push then pcall(push) end
 end
-if pull_active() then pcall(pull_step) end
 if not S.connected then
 if S.hold then
 
@@ -2462,16 +1724,11 @@ S.trim_at = os.clock()
 local h1, h2 = heap_info()
 log.info("iot", "periodic trim+gc, heap total=" .. tostring(h1) .. " used=" .. tostring(h2))
 end
-if S.recv_pending then
-local rp = S.recv_pending
-S.recv_pending = nil
-pcall(handle_downlink, rp.topic, rp.payload)
-end
 refresh_subs()
 local c = mqttcfg.load()
-local pub_platform = should_pub_platform()
 local pub_meta = should_pub_meta()
-local pub_topo = should_pub_topo()
+
+
 
 
 
@@ -2523,265 +1780,6 @@ if pub_meta and (os.time() - (S.res_at or 0)) >= c.interval_s then
 send_gw_res()
 end
 
-if pub_platform then
-
-
-
-
-if S.hello_at == 0 and not pulling() then
-log.info("iot", "hello on connect, mode=" .. get_mode())
-pcall(send_hello)
-elseif S.hello_at and S.hello_at > 0 and get_mode() == "platform"
-and not pulling()
-and (os.time() - S.hello_at) >= cfg.HELLO_RE_S then
-log.info("iot", "hello re-send (30min), mode=platform")
-pcall(send_hello)
-end
-
-
-
-
-
-
-
-
-
-
-
-local sig = nil
-local nodes_json = nil
-local prop_ids = nil  -- topo-ack-filter: 拓扑里的属性 ID 列表
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-if pub_topo and not pub_blocked() then
-if pubsched.ready("topo") then
-
-local cur_pids = {}
-local cur_slaves = {}  -- V2: 收集从机 ID
-local smap = cfgstore.alias_map()
-local mode = get_mode()
-if mode == "sniff" then
-local mtopo = monmod(true)   -- sniff 档: mon 必已加载
-for _, r in ipairs(((mtopo and mtopo.infer()) or {}).regs or {}) do
-local sa = smap["reg" .. tostring(r.addr or "")]
-local id = (sa and sa.id ~= "" and sa.id) or "reg" .. tostring(r.addr or "")
-cur_pids[id] = true
-if r.slave then cur_slaves[r.slave] = true end  -- V2
-end
-local pc = cfgstore.load_pull()
-for _, r in ipairs((pc and pc.regs) or {}) do
-local id, _ = prop_id_name(r)
-cur_pids[id] = true
-if pc.slave then cur_slaves[pc.slave] = true end  -- V2
-end
-else
-local c = active_cfg()
-if c and c.regs then
-for _, r in ipairs(c.regs) do
-local id, _ = prop_id_name(r)
-cur_pids[id] = true
-end
-if c.slave then cur_slaves[c.slave] = true end  -- V2
-end
-end
-local pid_list = {}
-for id in pairs(cur_pids) do pid_list[#pid_list + 1] = id end
-table.sort(pid_list)
-
-local slave_list = {}
-for s in pairs(cur_slaves) do slave_list[#slave_list + 1] = tostring(s) end
-table.sort(slave_list)
-local prop_sig = table.concat(pid_list, ",") .. "|slave=" .. table.concat(slave_list, ",")
-
-log.info("iot", "topo check: cur=" .. #pid_list .. " cached_sig=" .. tostring(S.topo_prop_sig and "yes" or "no") .. " sent_sig=" .. tostring(S.topo_sent_sig and "yes" or "no"))
-local need_rebuild = true
-if prop_sig == S.topo_prop_sig and S.topo_sent_sig then
-sig = S.topo_sent_sig
-prop_ids = S.topo_prop_ids
-need_rebuild = false
-log.info("iot", "topo skip: sig unchanged (cur=" .. #pid_list .. ")")
-else
-log.info("iot", "topo rebuild: sig changed (cur=" .. #pid_list .. ")")
-end
-if need_rebuild then
-
-
-
-local new_props = {}
-local has_new = false
-if S.topo_sent_props then
-for _, id in ipairs(pid_list) do
-if not S.topo_sent_props[id] then
-new_props[id] = true
-has_new = true
-end
-end
-else
-
-for _, id in ipairs(pid_list) do
-new_props[id] = true
-end
-has_new = true
-end
-if has_new then
-local ok, s, n, pids = pcall(topo_sig, new_props)
-if ok then
-sig = s
-nodes_json = n
-prop_ids = pids
-S.topo_at = os.clock()
-
-S.topo_prop_ids = prop_ids
-log.info("iot", "topo rebuilt: props=" .. #pids .. " sig=" .. tostring(s))
-
-
-
-local new_list = {}
-for id in pairs(new_props) do new_list[#new_list + 1] = id end
-table.sort(new_list)  -- 排序保证分批顺序稳定
-local total_new = #new_list
-local batch_start = 1
-local batch_num = 0
-local all_batches_ok = true
-while batch_start <= total_new do
-batch_num = batch_num + 1
-local batch_end = math.min(batch_start + TOPO_BATCH_SIZE - 1, total_new)
-local batch_ids = {}
-for i = batch_start, batch_end do
-batch_ids[new_list[i]] = true
-end
-
-local batch_parts, batch_pids
-local ok2, s2, n2, p2 = pcall(topo_sig, batch_ids)
-if ok2 then
-batch_parts = n2
-batch_pids = p2
-else
-log.warn("iot", "batch " .. batch_num .. " topo_sig failed: " .. tostring(s2))
-all_batches_ok = false
-break
-end
-if batch_parts then
-local pok, sent, e = pcall(send_topo, batch_parts)
-if pok and sent then
-S.topo_sent_props = S.topo_sent_props or {}
-for _, id in ipairs(batch_pids) do
-S.topo_sent_props[id] = true
-end
-
-S.topo_ack_props = S.topo_ack_props or {}
-for _, id in ipairs(batch_pids) do
-S.topo_ack_props[id] = true
-end
-log.info("iot", "topology posted (batch " .. batch_num
-.. "): parts=" .. #batch_parts
-.. " bytes=" .. topo.len(batch_parts)
-.. " props=" .. #batch_pids
-.. "/" .. total_new)
-else
-S.topo_fail_at = os.clock()
-S.topo_fail_n = (S.topo_fail_n or 0) + 1
-all_batches_ok = false
-log.info("iot", "topology batch " .. batch_num .. " failed: "
-.. tostring(e or sent))
-break  -- 本批失败，停止后续批次
-end
-end
-
-collectgarbage("collect")
-batch_start = batch_end + 1
-
-if batch_start <= total_new and sys then
-sys.wait(2000)
-end
-end
-
-if all_batches_ok then
-S.topo_sig = sig
-S.topo_sent_at = os.clock()
-S.topo_fail_at = nil
-S.topo_fail_n = 0
-S.topo_sent_sig = sig
-S.topo_prop_sig = prop_sig  -- V2: 全部批次成功后才更新签名
-pubsched.sent("topo")
-end
-else
-S.build_fail = (S.build_fail or 0) + 1
-log.warn("iot", "topo_sig failed, skip this round: " .. tostring(s))
-end
-else
-
-need_rebuild = false
-end
-end
-end
-end
-local backoff = math.min(10 * (3 ^ ((S.topo_fail_n or 1) - 1)), 60)
-if S.topo_fail_at and (os.clock() - S.topo_fail_at) > backoff then
-log.info("iot", "topology retry after " .. backoff
-.. "s backoff (fail_n=" .. (S.topo_fail_n or 0) .. ")")
-S.topo_sig = nil
-S.topo_fail_at = nil
-end
-end  -- if pub_platform end
-
-
-
-
-
-
-if should_pub_topo() and mqttcfg.load().manual_on then
-if pubsched.due("topo", cfg.TOPO_REBUILD_MS / 1000) then
-local sig, parts, pids = topo_sig()
-if sig and sig ~= S.topo_sig then
-local pok, sent, e = pcall(send_topo, parts)
-if pok and sent then
-S.topo_ack_props = S.topo_ack_props or {}
-for _, id in ipairs(pids) do
-S.topo_ack_props[id] = true
-end
-S.topo_sent_at = os.clock()
-log.info("iot", "topo posted (manual mqtt): props=" .. #pids)
-else
-S.topo_fail_at = os.clock()
-S.topo_fail_n = (S.topo_fail_n or 0) + 1
-end
-end
-end
-end
-
-
-
-if get_mode() ~= "idle" and pubsched.due("topo_keepalive", c.interval_s) then
-local pok, sent, e = pcall(send_topo, nil, true)
-if pok and sent then
-pubsched.sent("topo_keepalive")
-log.info("iot", "topo keepalive posted (empty)")
-else
-log.warn("iot", "topo keepalive failed: " .. tostring(e))
-end
-end
 
 if (os.clock() - (S.census_at or -1e9)) >= 30 then
 S.census_at = os.clock()
@@ -2797,28 +1795,6 @@ local r = lbs_request()
 S.lbs_at = os.time()
 if r then S.lbs = r end
 end
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -2850,33 +1826,16 @@ return false
 end
 reset_state()
 S.want_run = true
+
+
+if lane() == "platform" then
+local lk0 = get_link()
+if lk0 then lk0.S.on_apply = platform_on_apply end
+end
 if sys then
 
 
-
-
-
-
-
-
-
-
-
-sys.taskInit(function()
-while true do
-local want = S.want_run
-local ok, err = pcall(task_main)
-if ok then break end          -- 正常退出(want_run=false)
-log.warn("iot", "task_main error, restart: " .. tostring(err))
-S.want_run = want              -- 恢复用户原本的意图
-if not want then break end
-pcall(collector.trim_cache)
-local mredo = monmod(false)
-if mredo then pcall(mredo.trim_reqs) end
-collectgarbage("collect")
-if sys then sys.wait(1000) end
-end
-end)
+sys.taskInit(lane_loop)
 end
 log.info("iot", "started")
 return true
@@ -2886,13 +1845,25 @@ function M.is_running() return S.want_run end
 
 
 
-function M.is_connected() return S.connected == true end
+function M.is_connected()
+if lane() == "platform" then
+local lk = get_link()
+return lk and lk.is_connected() or false
+end
+return S.connected == true
+end
 
 function M.report_now()
+if lane() == "platform" then return platform_publish() end
 return publish()
 end
 
 function M.kick()
+if lane() == "platform" then
+local lk = get_link()
+if lk then lk.kick() end
+return
+end
 destroy_client()
 S.backoff = 1
 S.kick_flag = true
@@ -2907,6 +1878,14 @@ function M.hold(on)
 on = on and true or false
 if S.hold == on then return end
 S.hold = on
+if lane() == "platform" then
+local lk = get_link()
+if lk then
+if on then lk.stop() else lk.start() end
+end
+log.info("iot", "hold=" .. tostring(on))
+return
+end
 if on then
 
 
@@ -2936,7 +1915,7 @@ local c = mqttcfg.load()
 
 
 local prof = mqttcfg.profile(device_id())
-return {
+local s = {
 want_run = S.want_run,
 connected = S.connected,
 subscribed = S.subscribed,
@@ -2978,7 +1957,11 @@ dirty = S.dirty,
 
 
 
-pub = pubsched.status(),
+
+
+
+
+pub_sched = pubsched.status(),
 last_pub = S.last_pub,
 last_err = S.last_err,
 reject_reason = S.reject_reason,
@@ -3001,6 +1984,33 @@ heap = (function() local a, b = heap_info(); return { total = a, used = b } end)
 
 lua_kb = lua_kb(),
 }
+if lane() == "platform" then
+local lk = get_link()
+local st = lk and lk.status() or {}
+local ver = tostring(st.credVer or 1)
+s.protocol = "$vkbox/v1"
+s.connected = st.connected or false
+s.subscribed = st.subscribed or false
+s.paired = st.paired
+s.binding_id = st.bindingId
+s.node_key = st.nodeKey
+s.platform_rev = st.revision
+s.platform_applied = st.appliedVersion
+s.platform = st
+s.manual_on = false
+s.connected = st.connected or false
+if st.host then s.host = st.host end
+if st.port then s.port = st.port end
+if st.bindingId then
+s.pub = "$vkbox/v1/b/" .. st.bindingId .. "/c/" .. ver ..
+"/telemetry/" .. tostring(st.nodeKey or "")
+s.sub = "$vkbox/v1/b/" .. st.bindingId .. "/c/" .. ver .. "/command"
+s.pub_topics = { s.pub }
+s.sub_list = { s.sub }
+end
+if st.last_err then s.last_err = st.last_err end
+end
+return s
 end
 
 reset_state()

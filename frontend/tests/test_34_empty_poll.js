@@ -80,10 +80,16 @@ if (commitFn) {
 }
 
 // === 4. iot.lua: apply_fail 状态 ===
-// 找 pull_finish("apply_fail", ...) 调用
-const applyFailCall = iotLua.match(/pull_finish\(["']apply_fail["']/);
-assertEq(!!applyFailCall, true,
-  'iot.lua: pull_finish 用了 apply_fail 状态 (区分"拉取失败"和"应用失败")');
+// ⚠️ 2026-12: 原来这里断言 pull_finish("apply_fail", ...) —— 那套老平台的
+//   拉取状态机(connecting/helloing/waiting/apply_fail)整个退役了, iot.lua 里
+//   已经没有 pull_finish。平台档的落盘失败现在体现在 vkboxlite_link 的
+//   S.failed / last_err 上, R:STAT 的 platform.failed 能看到。
+assertEq(/pull_finish/.test(iotLua), false,
+  'iot.lua: 老拉取状态机(pull_finish)已退役');
+assertEq(/failed\s*=\s*S\.failed/.test(iotLua), true,
+  'iot.lua: 失败计数还在 (R:STAT 看得到)');
+assertEq(/platform_rev|platform_applied/.test(iotLua), true,
+  'iot.lua: R:STAT 带平台的 revision/appliedVersion (新协议的落盘结果)');
 
 // === 5. app.js: waitPullDone 识别 apply_fail ===
 // 不用 regex 取整个函数 (函数里有多处 return false, regex 贪婪/非贪婪会卡

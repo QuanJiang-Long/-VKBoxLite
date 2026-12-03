@@ -1499,6 +1499,31 @@ if ok then M.reply("RET:MQTT=OK") else M.reply("RET:FAIL:MQTT:" .. tostring(err)
 end)
 
 
+
+
+M.reg("W:BIND", function(arg)
+local t = jdecode(arg)
+if not t then
+
+t = {}
+for k, v in tostring(arg or ""):gmatch("([%w_]+)=([^&,\r\n]*)") do t[k] = v end
+end
+local okm, lk = pcall(require, "iot/vkboxlite_link")
+if not okm or not lk then return M.reply("RET:FAIL:BIND:no module") end
+local ok, err = lk.set_binding(t)
+if not ok then return M.reply("RET:FAIL:BIND:" .. tostring(err)) end
+log.info("cmd", "W:BIND ok bindingId=" .. tostring(t.bindingId))
+M.reply("RET:BIND=OK")
+end)
+
+
+M.reg("R:BIND", function()
+local okm, lk = pcall(require, "iot/vkboxlite_link")
+if not okm or not lk then return M.reply("RET:FAIL:BIND:no module") end
+reply_json("RET:BIND=", jencode(lk.status()))
+end)
+
+
 M.reg("W:MQTTRC", function()
 if not iot then return M.reply("RET:FAIL:MQTTRC:no iot") end
 iot.kick()

@@ -82,26 +82,7 @@ local function mon_status()
 end
 
 local MqttUtil = require "util/mqtt_util"
--- ⚠️ 12-fix-11 (2026-10-29): 拓扑的 JSON 拼装挪到独立模块。
---   拓扑是本机最大的一块连续内存需求(现场就是死在这上面), 而且平台的
---   物模型契约一个字段都不能多不能少 —— 独立成模块才能写模拟器单测盯着
---   它(tests/lua/test_topo.lua), 不用烧到现场才发现拼错了。
-local topo = require "iot/topo"
 
--- ⚠️ 12-fix-8 (2026-10-28): pullcfg 改成【惰性 require】。
---   sniff 档平台根本不下发配置(日志: "pullcfg done sniff 模式平台不下发配置"),
---   这个模块在 sniff 档一次都用不到, 却无条件占着 ~7.5KB 常驻堆。
---   现场实测: Lua 堆 307192 字节, idle 基线就 186KB(其中绝大部分是代码),
---   每 KB 都要命 —— 池用满 98.6% 时连协程栈都分配不出来 -> VM exit 重启。
---   只在 platform/pullpull 档(平台真的要下发配置时)才加载。
-local pullcfg_mod
-local function get_pullcfg()
-    if pullcfg_mod == nil then
-        local ok, p = pcall(require, "iot/pullcfg")
-        pullcfg_mod = (ok and p) or false
-    end
-    return pullcfg_mod or nil
-end
 
 -- ⚠️ 12-fix-7 (2026-10-28): U4 降级分包的每包点数。
 --   整包(77 个点 ≈ 6KB)拼不出来时(碎片化), 按这个数拆成 ~2KB 的小包,
@@ -179,9 +160,11 @@ end
 local M = {}
 
 -- 单元测试用: iot/pullcfg 有没有被拉进来 (12-fix-8)。
--- sniff 档平台不下发配置, 这个模块一次都用不到, 白占 ~7.5KB 常驻堆。
+-- ⚠️ 2026-12: iot/pullcfg 模块整个退役了(老平台配置拉取), 恒为 false。
+--   保留这个接口是因为 tests/lua/test_codesize.lua 还在用它守着
+--   "sniff/manual 档不许把平台拉取模块拉进堆"。
 function M.pullcfg_loaded()
-    return pullcfg_mod ~= nil and pullcfg_mod ~= false
+    return false
 end
 
 local S = {}
@@ -495,6 +478,32 @@ M._test_split_points = split_points
 --   轮询的 key 是配置里的 name 或 "r{addr}"(见 bus/poll.lua), 不带从机号
 --   —— 一份轮询配置只有一个 slave(cfg.normalize_poll), 直接取那份的
 -- 少了 -{n} 这个后缀, 平台无法把数据归属到子设备, 上报等于白发
+-- ⚠️ 2026-11-03: 预分配共享缓冲区（U4 分包用）
+--   表分配可以省 ~2KB/轮（Lua 字符串不可变，字符串那部分省不掉）。
+-- ⚠️ 2026-12: 这个块原来放在文件后面（build_items 之后），而 build_items
+--   就要用 SHARED_BUF.u4_items —— Lua 的 local 从【声明那行往后】才可见,
+--   声明在后面的写法在 build_items 里解析成【全局】SHARED_BUF(nil),
+--   一进来就 "attempt to index a nil value (global 'SHARED_BUF')"。
+--   publish() 有 pcall 兜着, 现场表现只是"U4 不发了"(日志里 build_items failed),
+--   根本看不出是作用域问题 —— 靠 luac -l 看到 GETGLOBAL 才定位到。
+--   现在块放在 build_items 之前。
+local U4_BUF_SIZE = 64     -- U4 分包上限
+local SLAVE_BUF_SIZE = 4   -- 最多 4 个从机
+
+local SHARED_BUF = {
+    -- 数据上报用
+    u4_items = {},        -- 64 槽（U4 分包）
+    u4_by_slave = {},     -- 4 槽（从机分组）
+}
+
+-- 初始化预分配槽位
+for i = 1, U4_BUF_SIZE do
+    SHARED_BUF.u4_items[i] = nil
+end
+for i = 1, SLAVE_BUF_SIZE do
+    SHARED_BUF.u4_by_slave[i] = nil
+end
+
 local function build_items()
     -- 2026-11-03: 构建前强制 trim + 双次 GC，确保有足够连续块 (~1KB)
     --   方案 A(阈值 160KB)无效：bfail 仍在 215.6KB 触发，GC 无法整理碎片
@@ -948,331 +957,10 @@ local function lua_kb()
     return collectgarbage("count")
 end
 
--- 内部 parity 0/1/2 -> 平台单字母。PULL_PARITY(core/config.lua)是正方向
--- "none/even/odd"->0/1/2, 这里是它的逆; 单独写死而不是反查 PULL_PARITY,
--- 免得为一次反查把整表遍历一遍
-local PARITY_LETTER = { [0] = "N", [1] = "E", [2] = "O" }
+-- ⚠️ 2026-12: 老平台的拓扑拼串(serial_json)删了 —— 只被 build_topo 用,
+--   那段整个退役。新协议的 node.register 里串口参数由
+--   vkboxlite.payload_node_register 自己带。
 
--- U2 的 serial 段。port 固定 /dev/ttyS1: 485 走 uart1(日志 Uart_ChangeBR
--- 一路都是 uart1), 平台侧也按这个名字认串口
-local function serial_json(c)
-    c = c or {}
-    return string.format('{"port":"/dev/ttyS1","baudRate":%d,"dataBits":%d,"stopBits":%d,"parity":%s}',
-        c.baud or cfg.BAUD, c.databits or cfg.DATABITS,
-        c.stopbits or cfg.STOPBITS, MqttUtil.jstr(PARITY_LETTER[c.parity or cfg.PARITY] or "N"))
-end
-
--- U2 的一个子设备。两个来源, 保真度差很远:
---   poll/pollpull: active_cfg() —— 平台下发的正经配置, id/name/dtype 全是真的
---   sniff: mon.infer() —— 旁听推断, 只有 slave/addr/count/fc, 没有名字和类型,
---          id/name 只能按地址现造("r"+addr), dtype 默认 uint16。平台上看到
---          的名字会是地址而不是中文别名, 想看得顺眼得让用户配一份轮询表
--- ⚠️ nodeIndex 必须和 U4 的 -{n} 同一套序号(都按从机地址升序), 否则平台把
---    建档的子设备和上报的数据对不上, 症状是"拓扑发成功了但数据不进去"
--- ⚠️ props 条数封顶 (纵深防御, 2026-10): 推断表万一被撑大(异常 qty
---   的请求帧), 这里拼出来的 JSON 会是几 MB, 一个分配就把
---   Lua 堆(203K)顶爆 → "not enough memory for buffer allocation"
---   → VM 退出 → 设备重启(现场表现: 跑着跑着莫名重启)。
---
--- 11-fix (2026-10-27) 从 128 降到 64: 快照实测 sniff 档只有 8~9 个点,
---   128 条时单次 table.concat 要 ~19KB 连续内存, 在 203K 堆上是灾难级
---   分配; 64 条约 ~10KB。
---   ⚠️ 只影响 sniff 档: 拓扑只在 should_pub_topo() 为真时才拼, 而那个
---   闸门只对 sniff 返回 true (iot.lua 的 should_pub_topo)。platform 档的
---   物模型是平台自己下发的, 设备不通过 U2 拓扑上报它, 所以这里砍条数
---   砍不到 platform 头上。
--- ⚠️ V2 (2026-11-09): 128 点支持，MAX_PROPS 64→128
-local MAX_PROPS = 128
-
--- ⚠️ topo-batch (2026-11-02): 拓扑分批发送, 每批最多 TOPO_BATCH_SIZE 个 property。
---   原因: 82 个 property 的全量拓扑约 6KB, 在 300KB 堆上分配容易触发 OOM。
---   分批后每批约 1.5-2KB, 内存压力大幅降低。
---   hello 也复用这个常量(hello 带 nodes 最多 20 个 property)。
---   批次间隔 2 秒(下面 sys.wait 里写死), 避免触发平台限流。
-local TOPO_BATCH_SIZE = 20
-
--- ⚠️ 2026-11-03: 预分配共享缓冲区（拓扑 + 数据上报共用）
---   拓扑和数据上报是串行执行的（单协程 task_main），不会同时使用，
---   所以可以共用同一组预分配表，避免每次创建新表产生的碎片。
---   字符串分配无法避免（Lua 字符串不可变），但表分配可以省 ~2KB/轮。
-local TOPO_BUF_SIZE = 128  -- 最大属性数（与 MAX_INFER_ROWS 对齐）
-local U4_BUF_SIZE = 64     -- U4 分包上限
-local SLAVE_BUF_SIZE = 4   -- 最多 4 个从机
-
-local SHARED_BUF = {
-    -- 拓扑用
-    topo_parts = {},      -- 128 槽（property 片段）
-    topo_prop_ids = {},   -- 128 槽（属性 ID）
-
-    -- 数据上报用
-    u4_items = {},        -- 64 槽（U4 分包）
-    u4_by_slave = {},     -- 4 槽（从机分组）
-}
-
--- 初始化预分配槽位
-for i = 1, TOPO_BUF_SIZE do
-    SHARED_BUF.topo_parts[i] = nil
-    SHARED_BUF.topo_prop_ids[i] = nil
-end
-for i = 1, U4_BUF_SIZE do
-    SHARED_BUF.u4_items[i] = nil
-end
-for i = 1, SLAVE_BUF_SIZE do
-    SHARED_BUF.u4_by_slave[i] = nil
-end
-
--- 一条 property 的 id/name 怎么定(平台靠 id 把数据对上号)。
---   pid/pname: 别名表指定的 id/name (2026-10), 优先
---   name:     用户配的真名, 但 "r123" 这种默认名不算
---   alias:    别名表的备用名
---   兜底:     reg<addr> —— 必须跟 U4 上报的 key(reg<addr>)一致,
---             平台按 id 匹配 property, 对不上就"拓扑建了但数据不进去"
-local function prop_id_name(r)
-    local id
-    if r.pid and r.pid ~= "" then
-        id = r.pid
-    elseif r.name and r.name ~= "" and not r.name:match("^r%d+$") then
-        id = r.alias or r.name
-    else
-        id = "reg" .. tostring(r.addr or "")
-    end
-    local nm = (r.pname and r.pname ~= "" and r.pname) or r.alias or id
-    return id, nm
-end
-
--- U2 的 nodes[]。返回【片段表】(不是成品串), nil+原因表示拓扑还没成形
--- (从机没识别出来/没配寄存器表)。
---
--- ⚠️ 12-fix-11 (2026-10-29): 这里不再造每行的小表, 也不再拼大串。
---   原来每个地址要过 put() 造两张表(6 字段 + 7 字段 = 406 字节),
---   82 个地址 = 33KB 垃圾/轮; 而且 nodes 串要再拼两次(nodes 本身 +
---   指纹拷贝 + 发布用的 body), 同时活着 4 份 8KB+ 的连续串 → 现场
---   8.3KB 都切不出来 → 拓扑一帧都没发出去。
---   现在: 解析出来的 id/name 立刻变成 property 片段, 中间不留表;
---   片段全部塞进一个表, 最后由 send_topo 一次 table.concat 成 body。
---   行本身直接引用 mon 的行(活的行谁都不动), 只多两个平行数组
---   (addrs/props)当分组用。
---
--- sniff 档的 RegisterData[] = 旁听推断 ∪ 平台下发配置, 同名同址以配置覆盖:
--- 平台是按我们上报的拓扑来建设备和生成配置的(用户确认), 只报推断那几条,
--- 平台就只认那几条; 配置落地后带真名(CT1/A相电流)的寄存器必须补进去才不缺项。
--- 因为拓扑指纹拿本函数产物当指纹, 配置一落地签名就变, 会自动补发一次 ——
--- 实测过的时序坑: 拓扑比配置落盘早 1 秒发(报的是推断出的 2 条裸名), 之后
--- 签名不变就再也不补发, 平台上建的物模型和数据面对不上
--- sniff 的 serial 参数必须用探测到的那几个值: active_cfg() 在 sniff 下返回的
--- 是 ds_poll 手工档的默认 9600, 而总线的波特率是自动识别出来的。拿错的
--- 波特率上报, 平台就照它建配置 —— 实测识别出 2400 却发了 9600, 平台回的
--- 建设配置 baud 就是 9600, 拿这份配置去轮询一帧都收不到
--- ⚠️ incr-topo (2026-10-30): 新增 only_ids 参数(可选)。
---   only_ids = nil: 构建完整拓扑(首次发送 / property 列表变化时)
---   only_ids = {id=true}: 只构建这些 property 的拓扑(增量发送)
---   增量拓扑只有几百字节, 不会 OOM; 完整拓扑 6KB+, 堆碎片时容易失败。
--- ⚠️ incr-topo (2026-10-30): 新增 only_ids 参数 (可选)。
---   only_ids = nil: 构建完整拓扑 (首次发送 / property 列表变化时)
---   only_ids = {id=true}: 只构建这些 property 的拓扑 (增量发送)
---   增量拓扑只有几百字节, 不会 OOM; 完整拓扑 6KB+, 堆碎片时容易失败。
--- ⚠️ hello-nodes (2026-11-02): 新增 max_props 参数 (可选)。
---   max_props = nil: 不限制 property 数量
---   max_props = 20: 最多构建 20 个 property 的拓扑 (用于 hello 带 nodes)
--- ⚠️ topo-batch (2026-11-02): 增加 skip_ids 参数 —— 分批发送时跳过前几批已包含的 property。
---   only_ids: 只包含这些 property (增量模式)
---   max_props: 最多包含多少个 property (hello-nodes 限制)
---   skip_ids: 跳过这些 property (分批模式, 跳过前几批已发的)
-local function build_topo(only_ids, max_props, skip_ids)
-    local mode = get_mode()
-    -- ⚠️ 2026-11-03: 使用预分配缓冲区，避免每次创建新表
-    local parts = SHARED_BUF.topo_parts
-    local prop_ids = SHARED_BUF.topo_prop_ids
-    -- 清空缓冲区（不创建新表）
-    for i = 1, #parts do parts[i] = nil end
-    for i = 1, #prop_ids do prop_ids[i] = nil end
-    -- V2: addr → prop_ids 索引映射，用于覆盖时定位正确位置
-    local pos = {}
-    if mode == "sniff" then
-        -- 走到这里 mon 必已加载(进 sniff 档就是它加载的), 这里只是取引用
-        local mon = monmod(true)
-        -- 2026-11: sniff 持久化后, 推断表行里自带 name/id, 不再查 alias_map
-        -- 优先用行里的 name/id, 没有则回退到 alias_map (兼容旧数据)
-        local smap = cfgstore.alias_map()
-        -- 分组: slave → { addrs = {}, props = {} }
-        local groups, gorder = {}, {}
-        local function group_of(slave)
-            local g = groups[slave]
-            if not g then
-                g = { addrs = {}, props = {} }
-                groups[slave] = g
-                gorder[#gorder + 1] = slave
-            end
-            return g
-        end
-        -- ① 旁听推断出来的行(直接引用, 不复制)
-        for _, r in ipairs((mon.infer() or {}).regs or {}) do
-            local g = group_of(r.slave)
-            -- 2026-11: 优先用行里的 name/id (持久化加载的), 否则查别名表, 最后回退 reg<addr>
-            local id, nm
-            if r.id and r.id ~= "" then
-                id = r.id
-                nm = (r.name and r.name ~= "") and r.name or id
-            else
-                local sa = smap["reg" .. tostring(r.addr or "")]
-                if sa then
-                    id = (sa.id ~= "" and sa.id) or ("reg" .. tostring(r.addr or ""))
-                    nm = (sa.name ~= "" and sa.name) or id
-                else
-                    id = "reg" .. tostring(r.addr or "")
-                    nm = id
-                end
-            end
-            -- ⚠️ dtype 口径保持原样(12-fix-11 不动它): 原来这里读的是
-            --   r.dtype_summary —— 12-fix-6 把推断表改成累加器之后, 行里
-            --   已经没这个字段了, 所以 sniff 档的物模型 dataType 一直是
-            --   "uint16"(32bit 寄存器也会报成 uint16)。这是 12-fix-6 带来的
-            --   回归, 但改它等于动平台的物模型契约(平台到底收不收
-            --   uint32/int32/float32 还没在现网验过), 单独一次改, 不混在
-            --   内存优化里。见 lua/README.md「物模型 dataType」。
-            -- ⚠️ incr-topo (2026-10-30): 增量过滤 —— only_ids 不为 nil 时,
-            --   只包含在 only_ids 集合里的 property, 跳过其他的。
-            -- ⚠️ hello-nodes (2026-11-02): max_props 限制 —— 达到上限后跳过。
-            -- ⚠️ topo-batch (2026-11-02): skip_ids 过滤 —— 分批发送时跳过前几批已包含的。
-            if only_ids and not only_ids[id] then
-                -- 增量模式, 这个 property 不是新增的, 跳过
-            elseif skip_ids and skip_ids[id] then
-                -- 分批模式, 这个 property 前几批发过了, 跳过
-            elseif max_props and #prop_ids >= max_props then
-                -- hello-nodes 模式, 已达到上限, 跳过
-            else
-                g.addrs[#g.addrs + 1] = r.addr
-                g.props[#g.props + 1] = topo.prop(id, nm, "uint16", r.slave, r.addr, 1)
-                prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 记录属性 ID
-                pos[r.addr] = #prop_ids  -- V2: 记录位置
-            end
-        end
-        -- ② 平台下发的配置行: 同址覆盖推断行(用户配的真名优先)
-        local pc = cfgstore.load_pull()
-        for _, r in ipairs((pc and pc.regs) or {}) do
-            local g = group_of(pc.slave)
-            local id, nm = prop_id_name(r)
-            local prop = topo.prop(id, nm, r.dtype or "uint16", pc.slave, r.addr, r.count or 1)
-            -- V2: 用 pos[addr] 定位，不再扫描 g.addrs
-            local hit = pos[r.addr] or 0
-            if hit > 0 then
-                -- ⚠️ incr-topo (2026-10-30): 增量过滤
-                -- ⚠️ topo-batch (2026-11-02): skip_ids 过滤
-                if only_ids and not only_ids[id] then
-                    -- 增量模式, 跳过(但保留原位置, 不覆盖)
-                elseif skip_ids and skip_ids[id] then
-                    -- 分批模式, 跳过(但保留原位置, 不覆盖)
-                elseif max_props and #prop_ids >= max_props then
-                    -- hello-nodes 模式, 已达到上限, 跳过
-                else
-                    g.props[hit] = prop
-                    prop_ids[hit] = id  -- V2: 用 pos 定位，覆盖正确的 ID
-                end
-            else
-                -- ⚠️ incr-topo (2026-10-30): 增量过滤
-                -- ⚠️ topo-batch (2026-11-02): skip_ids 过滤
-                if only_ids and not only_ids[id] then
-                    -- 增量模式, 跳过
-                elseif skip_ids and skip_ids[id] then
-                    -- 分批模式, 跳过
-                elseif max_props and #prop_ids >= max_props then
-                    -- hello-nodes 模式, 已达到上限, 跳过
-                else
-                    g.addrs[#g.addrs + 1] = r.addr
-                    g.props[#g.props + 1] = prop
-                    prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 新增 ID
-                end
-            end
-        end
-        local st = mon.status()
-        local d = st.detected
-        local ser = {
-            baud = (d and d.baud) or st.baud,
-            databits = (d and d.databits) or 8,
-            stopbits = (d and d.stopbits) or 1,
-            parity = (d and d.parity) or 0,
-        }
-        table.sort(gorder)
-        for i, s in ipairs(gorder) do
-            local g = groups[s]
-            local props = g.props
-            if #props > MAX_PROPS then
-                local cut = {}
-                for j = 1, MAX_PROPS do cut[j] = props[j] end
-                props = cut
-            end
-            topo.node_parts(parts, i, s, serial_json(ser), "sniff_s" .. s, props)
-        end
-        return parts, prop_ids, "还没识别到在线的从机"
-    end
-    -- 一份轮询配置只有一个 slave(cfg.normalize_poll), 所以轮询档恒一个节点
-    local c = active_cfg()
-    if not (c and c.regs and #c.regs > 0) then
-        return nil, nil, "没有可用的寄存器表"
-    end
-    local props = {}
-    for _, r in ipairs(c.regs) do
-        if #props >= MAX_PROPS then break end
-        local id, nm = prop_id_name(r)
-        -- ⚠️ incr-topo (2026-10-30): 增量过滤
-        -- ⚠️ topo-batch (2026-11-02): skip_ids 过滤
-        if only_ids and not only_ids[id] then
-            -- 增量模式, 跳过
-        elseif skip_ids and skip_ids[id] then
-            -- 分批模式, 跳过
-        else
-            props[#props + 1] = topo.prop(id, nm, r.dtype or "uint16", c.slave, r.addr, r.count or 1)
-            prop_ids[#prop_ids + 1] = id  -- topo-ack-filter: 记录属性 ID
-        end
-    end
-    topo.node_parts(parts, 1, c.slave, serial_json(c), "sniff_s" .. c.slave, props)
-    return parts, prop_ids
-end
-
--- 拓扑签名: 拿 build_topo 的产物做指纹。不另造一套字段遍历是因为
--- 拼串的时候从机/寄存器/串口参数全进去了, 内容变了就是拓扑真变了。
---
--- ⚠️ 11-fix (2026-10-27): 同时把片段表带出去, 给 send_topo 复用。
---   原来 task_main 每轮要 build 两次(拓扑指纹一次 + 发送一次), 每次都是
---   mon.infer() 重建整张推断表 + node_json + 两层 table.concat, 白扔一半
---   分配预算 —— sniff 档偶发 "not enough memory for buffer allocation"
---   → Lua VM exit → 设备重启, 崩点就在这些大字符串拼接上。
---   复用还有一个附带好处: 签名与实际发布内容【严格一致】, 不会再出现
---   "发了新内容却存了旧签名" 导致下一轮又重发一遍。
---
--- ⚠️ 12-fix-11 (2026-10-29): 指纹从【整串】改成【哈希】。
---   原来指纹 = "#长度:" .. nodes 串 —— 那是要常驻一份 8.5KB 连续内存的
---   (S.topo_sig), 而且发布时 body 又要拼一份, 峰值连续块需求 25KB。
---   现在指纹 = 片段内容的 31 位哈希(几十字节), 峰值降到 8.6KB。
--- ⚠️ incr-topo (2026-10-30): 新增 only_ids 参数, 传给 build_topo 做增量构建。
---   only_ids = nil: 完整构建; only_ids = {id=true}: 只构建新增属性。
-local function topo_sig(only_ids)
-    -- ⚠️ 12-fix-7: 拼拓扑那几 KB 连续内存之前先按水位回收一次。
-    --   现场(41 分钟): 拓扑这条只要 1.2KB 连续块都申请不到
-    --   ("not enough memory for buffer allocation") —— 池子被 churn 切碎了。
-    --   完整回收能把碎片并回大块(要现场验证, 所以加了日志)。
-    -- 2026-11-03: 构建前强制 trim + 双次 GC，确保有足够连续块 (~4KB)
-    pcall(collector.trim_cache)
-    local mtr = monmod(false)          -- manual/platform 档没有 mon 的请求缓存可清
-    if mtr then pcall(mtr.trim_reqs) end
-    collectgarbage("collect")
-    collectgarbage("collect")
-    reclaim_if_high()
-    local parts, prop_ids = build_topo(only_ids)
-    if not parts then return nil end
-    return topo.sig(parts), parts, prop_ids
-end
-
--- U2 是【双重用途】, 靠 body 里有没有 nodes[] 区分语义(用户确认):
---   带 nodes[]    → 子设备拓补建档(建子设备 + 绑定 + 物模型)
---   不带 nodes[]  → 上报网关元数据(imei/iccid/信号/经纬度)
--- 所以拆成两个函数各发一帧, 不合成一帧 —— 合成会让平台拿不准这帧该干嘛。
--- 两帧共用 topic 和 qos, 用 pcall 包 publish, 失败只回 false 不抛
-
--- 把 "2.0.0" 变成 20000 这种纯数字。平台侧 firmwareVersion 是 BigDecimal,
--- 传字符串会【整帧被丢】(用户确认), 而我们全程只有字符串版本号, 必须转。
--- 取 major*10000 + minor*100 + patch, 与文档示例 v0.4.0 -> 400 同口径;
--- 解析不出就退回 0, 不留字符串也不编一个大数
 local function fw_num()
     local v = _G.VERSION or ""
     local a, b, c = v:match("^(%d+)%.(%d+)%.(%d+)")
@@ -1338,63 +1026,6 @@ local function send_meta()
     return pub(string.format(cfg.PLATFORM_INFO_TOPIC, did), "{" .. table.concat(p, ",") .. "}", 1)
 end
 
--- 带 nodes[] 的那帧: 子设备拓补建档。
--- V3 平台要求顶层 vendor/model/fwVersion/ts(ms), 走'建子设备'路径
--- 自述字段(imei/iccid/位置等)归 send_meta, 不重复
--- parts_in: 由 topo_sig 传进来的【片段表】(11-fix)。不给才自己 build 一次。
---   正常路径永远走 topo_sig 那份, 所以每轮只 build 一次。
---
--- ⚠️ 12-fix-11 (2026-10-29): body 也改成【一次拼完】。
---   原来 string.format('...,"nodes":[%s]}', nodes) 会在 nodes 串之外
---   再造一份完整的 body(8.6KB 连续), 跟 nodes(8.5KB)同时活着 ——
---   现场池子 95% 时, 这 8.6KB 连续块就是切不出来的那个。
---   现在固定字段 + nodes 片段全塞进一个表, 一次 table.concat 出 body。
---   拼出来的字节跟老逻辑【逐字节一致】(平台的物模型契约不能动)。
--- V1-4 拆分 (2026-11-06): 支持发送空拓扑（不带 nodes）作为保活
--- empty=true 时发送 {"vendor":...,"model":...,"fwVersion":...,"ts":...,"nodes":[]}
--- empty=false/nil 时发送带 nodes 数组的完整拓扑
-local function send_topo(parts_in, empty)
-    local did = cur_did()
-    if not did then return false, "无 SN" end
-    -- 识别未成功前不发拓扑 (见 pub_blocked)。旧门闸只看 detecting, 兜底失败
-    -- 之后 detecting=false 但其实没识别成功, 照样会发 —— 现在统一按"未成功"判
-    if pub_blocked() then return false, "识别未完成" end
-    local parts = parts_in
-    if not parts and not empty then
-        local p, err = build_topo()
-        if not p then return false, err end
-        parts = p
-    end
-    local b = {
-        '{"vendor":', MqttUtil.jstr("VKBox"),
-        ',"model":', MqttUtil.jstr(cfg.PLATFORM_MODEL),
-        ',"fwVersion":', MqttUtil.jstr(_G.VERSION or "0.0.0"),
-        -- ⚠️ 12-fix-11 (2026-10-29): ts 用 MqttUtil.ms_of(os.time())(秒 → 毫秒串)。
-        --   原来写的是 tostring(os.time() * 1000) —— 32 位固件上整数回绕成
-        --   负数(实测 -2036609728)。ms_of 是框架里早就有的正确写法,
-        --   而且 U4 的 ts 本来就是字符串(平台在收 ✓), 这里跟 U4 保持一致。
-        ',"ts":"', MqttUtil.ms_of(os.time()), '"',
-        ',"nodes":[',
-    }
-    if parts then
-        for i = 1, #parts do b[#b + 1] = parts[i] end
-    end
-    b[#b + 1] = ']}'
-    local body = table.concat(b)
-    return pub(string.format(cfg.PLATFORM_INFO_TOPIC, did), body, 1)
-end
-
--- 元数据指纹: 只挑会变的字段(imei/iccid/csq/主机名), 版本和型号是常量不必算。
--- 拿这几个字段拼串当指纹, 变了就重发, 和 topo_sig 同一套路
--- ⚠️ 12-fix-4 (2026-10-28): csq 从指纹里【摘掉】了(用户拍板)。
---   指纹的语义是"要不要重建平台模型"的身份标识 —— imei/iccid/host/位置
---   这些几乎不变的东西。csq 是【会变的数值】, 混进去的后果是:
---     信号强度一变 → 指纹变 → 重发元数据帧 → 平台按契约重建模型
---     → 回推 config/get → 我们再发拓扑 …… 每秒一轮, 白烧流量,
---     还把平台拖进"重建模型"的循环里。
---   现场实测(2026-10-28): 元数据帧从"偶尔"变成每 10~20 秒一帧, 每次
---   都是 csq 变了 29→27→30→28→26 在牵着走。
---   csq 仍然在 payload 里(只是不再参与指纹), 靠 interval_s 定期带上去。
 local function meta_sig()
     local lbs_lat = S.lbs and S.lbs.lat or 0
     local lbs_lng = S.lbs and S.lbs.lng or 0
@@ -1518,59 +1149,20 @@ local function send_gw_res()
     return true
 end
 
--- U7: 指令回执。粒度只到"入队/拒绝": poll.enqueue_write 是异步的, 真正上
--- 总线的结果只有 write_status() 的汇总 done/fail, 分不出是哪一条。所以
--- 入队成功的 value 回原值, 拒绝的(地址解析不出/值非法/队列满)回 null ——
--- 这正是文档"失败项 value 回 null"里的失败项, 但【不等于已写到总线】。
--- 要精确到总线结果得给 poll 的写队列加 per-item 回调, 本次不做
-local function func_reply(rs)
-    if not rs or #rs == 0 then return false end
-    local did = cur_did()
-    if not did then return false end
-    local ok, e = pub(string.format(cfg.PLATFORM_FPOST_TOPIC, did),
-        items_json(rs, nil), 1)
-    if not ok then
-        log.warn("iot", "func reply fail:", tostring(e))
-        return false
-    end
-    return true
-end
-
--- conack 时的订阅清单。文档"订阅关系"明确下行 topic 三路同（sniff/platform/
--- manual 都是 /service/invoke 系列 + config/pset/pget 等 5 条），所以除 idle 外
--- 所有档都订同一份，不再按模式分流：
+-- ⚠️ 2026-12: U7 指令回执(func_reply)删了 —— 它的唯一调用点是老平台的
+--   handle_downlink(property/set 的回执), 那条路整个退役。新协议的指令回执
+--   走 $vkbox/v1 的 .../result, 由 vkboxlite_link 发。
 --
--- idle：什么都不订。idle 是"未接任务"的原始态，此时 MQTT 连接可以是通的
---   （凭证、broker 都与模式无关），但订阅意味着接收平台下行，而拉取配置
---   (config/get) 和下行写 (property/set 系列) 都只在 poll/pollpull/sniff
---   下才有意义。idle 订着 = 设备还没开始采数就先挂在平台的接收侧，
---   看着像已经接了任务，实际一个字节都不会用上。
+-- 订阅清单。
 --
--- 其余三档：5 条平台 topic（4 条 gw 前缀 + 1 条 node 前缀），一条都不能少：
---   ① D1(/gw/config/get/{sn}) 是"拉取配置"链路唯一的入口
---   ② service/invoke + property/set + property/get 是平台侧另外三类下行，
---      不订就收不到服务调用/属性设置/全量查询，且无报错
---   ③ D2-node(/node/service/invoke/{sn}-1) 是子设备级服务调用的下行：
---      {-N} 跟 U4 上报的 -{n} 同序列(子设备序号), 按档案从机数精确展开,
---      broker 不支持通配(Step3b 实证, 见 .agent-memory/d2-topic-switch-log)
---   这些 topic 是 core/config.lua 的平台常量，不随配置变
---
--- ⚠️ 手动档额外还要订用户填的 sub_topic：手动档连的是用户自己的 broker，
---    平台那套 /sys/thing/gw/{sn} 拼出来也没人往那儿发。不订用户那条 =
---    用户配的下行永远收不到。自动档的 sub 与 config/get 同形，上面已去重
--- ⚠️ 曾按 manual_on 分流过，导致 sniff 沿用切入前那份清单：从 idle 进 sniff
---    会是空的，从手动配置进 sniff 又少订 4 条平台 topic，平台下发到设备全丢。
--- D2-node 订阅清单: 与 U4 上报的 -{n} 同语义 (n=子设备序号, 从机地址升序
--- 1..K; 不是 slave 地址)。broker 不支持通配 (Step3b 实证), 按档案从机数
--- 精确展开。当前架构单从机 (pullcfg 只解析 devices[0]) → 恒订 -1;
--- 多从机扩展点: pullcfg 存下 devices[] 列表后, 在这里展开成 -1..-K
-local function node_invoke_topics(did)
-    local topics = {}
-    -- TODO(pullcfg 多从机): 平台快照 devices 台数 → 序号 1..#devices
-    topics[1] = string.format(cfg.PLATFORM_FUNC_NODE_TOPIC, did) .. "-1"
-    return topics
-end
-
+-- ⚠️ 2026-12: 老平台那 5 条 (/sys/thing/gw/config/get、gw/service/invoke、
+--   node/service/invoke、gw/property/set、gw/property/get) 整块删掉了。
+--   理由有两个:
+--     ① 新协议只订 $vkbox/v1/b/{bindingId}/c/{ver}/command 一个 topic,
+--        订阅由 iot/vkboxlite_link.lua 负责, 不走这里;
+--     ② 新凭证的 ACL 只放行 $vkbox/v1/... —— 订老 topic 会被 broker 直接
+--        断连(1005), 表现为"刚连上就掉线", 极难查。
+--   手动档的唯一入口是用户自己填的 sub_topic, 这条一直都在。
 local function build_subs()
     local subs = {}
     local function add(t)
@@ -1581,45 +1173,10 @@ local function build_subs()
         subs[#subs + 1] = t
     end
     if get_mode() == "idle" then return subs end
-    local did = S.device_id
-    if not did or did == "" then return subs end
-    -- 手动档不订平台下行：manual 完全独立于平台, 唯一入口是用户 sub_topic
-    if not mqttcfg.load().manual_on then
-        add(string.format(cfg.PLATFORM_GET_TOPIC, did))
-        -- D2 服务调用：gw 级 + node 级。node 级按档案从机动态生成精确订阅
-        -- （订阅循环逐条 pcall, 单条被拒不连坐其他订阅）
-        add(string.format(cfg.PLATFORM_FUNC_TOPIC, did))
-        for _, t in ipairs(node_invoke_topics(did)) do
-            add(t)
-        end
-        add(string.format(cfg.PLATFORM_PSET_TOPIC, did))
-        add(string.format(cfg.PLATFORM_PGET_TOPIC, did))
-    end
     add(S.sub)
     return subs
 end
 
--- 平台 topic 发布的中央闸门: idle/manual 全不发, 只 pollpull/sniff 走
--- U1/U2/U3/U5/U6/U7 全部受这个 gate 管, U4 的 manual 路径仍走用户 pub_topic
-local function should_pub_platform()
-    if get_mode() == "idle" then return false end
-    if mqttcfg.load().manual_on then return false end
-    return true
-end
-
--- U2 topo (带 nodes[]) 单独的闸门: 只有 sniff 主动建档需要发,
--- pollpull 的拓扑由平台 configSnapshot 下发(平台已知道/对方主动),
--- device 再发回去是闭环+浪费, 触发后还会被 60s 兜底限制 (见 L1460)。
--- idle/poll 拓扑没意义
-local function should_pub_topo()
-    return get_mode() == "sniff"
-end
-
--- U2 meta (不带 nodes[], 走 /sys/thing/gw/info/post/{sn}) 单独的闸门:
--- manual 也发 (用户需求, 2026-10-13: 填 W:MQTT 后走用户 broker / 平台),
--- sniff 主动建档需要发, platform configSnapshot 后由 send_gw_res 带过,
--- 但 send_meta 不管 platform 怎么走, 只要指纹变就发, 简化一份冗余.
--- idle 不发: 切回 idle 设备已经退场, 继续发会污染平台档案
 local function should_pub_meta()
     local m = get_mode()
     if m == "idle" then return false end
@@ -1672,7 +1229,12 @@ local function on_mqtt(cli, event, data, payload)
         log.info("iot", string.format("conack ok, subscribed=%s, topics=[%s]",
             tostring(S.subscribed), table.concat(subs, " ")))
     elseif event == "recv" then
-        S.recv_pending = { topic = data, payload = payload }
+        -- ⚠️ 2026-12: 老平台的下行分发(handle_downlink)删了 —— 平台档走
+        --   $vkbox/v1 的 vkboxlite_link 自己收自己分发; 手动档收的是用户自己
+        --   broker 上的东西, 老协议那套(property/set 写寄存器等)不再需要。
+        --   这里【不丢弃】: 记一笔, 便于现场看"到底有没有人在发"。
+        S.rx_frames = (S.rx_frames or 0) + 1
+        S.rx_last_topic = tostring(data)
     elseif event == "disconnect" or event == "error" then
         S.connected = false
         S.subscribed = false
@@ -1813,193 +1375,6 @@ local function wait_kickable(ms)
     end
 end
 
-local function downlink_write(items)
-    local ok, poll = pcall(require, "bus/poll")
-    if not ok or not poll then
-        log.error("iot", "downlink write: bus/poll 不可用")
-        return 0, 0
-    end
-    -- ⚠️ 必须按当前在用的槽取寄存器表和默认从机地址, 不能写死 ds_poll:
-    --    拉取档在采的是 ds_pull, 平台的 id 是按那份表下发的。拿 ds_poll 解析
-    --    会全部落到 write item unresolvable, 从机地址也可能取错
-    local c = active_cfg()
-    local regs = (c and c.regs) or {}
-    -- 默认从机地址只读一次: 挂在循环里等于每条缺 slave 的下行都重读一次 fskv+JSON
-    local dslave = (c and c.slave) or cfg.SLAVE_ADDR
-    local function resolve_addr(k)
-        if not k then return nil end
-        if type(k) ~= "string" then
-            -- 纯数字直接当地址, 避免对 number 调 :lower()
-            if type(k) == "number" then return math.floor(k) end
-            return nil
-        end
-        for _, r in ipairs(regs) do
-            if r.name == k or r.alias == k then return r.addr end
-        end
-        local lk = k:lower()
-        for _, r in ipairs(regs) do
-            if r.name:lower() == lk or (r.alias and r.alias:lower() == lk) then return r.addr end
-        end
-        return nil
-    end
-    -- 安全取数: 下行 JSON 字段可能缺失或类型不对, 统一走 tonumber 兜底
-    local function dnum(v)
-        if v == nil then return nil end
-        local n = tonumber(v)
-        return n
-    end
-    -- 每条的结果, 给 U7 指令回执用: value = 入队成功的原值, nil = 拒绝。
-    -- 只能到这个粒度, 理由见 func_reply 上头那段
-    local results = {}
-    local nok, nfail = 0, 0
-    for _, it in ipairs(items) do
-        local dkey = it.id or it.name or it.key or it.regName or it.reg_name
-        local addr = dnum(it.addr or it.address or it.reg or it.register or it.offset)
-        if not addr then addr = resolve_addr(dkey) end
-        local slave = dnum(it.slave or it.dev or it.device or it.slaveId or it.slave_id)
-        if not slave then slave = dslave end
-        -- 回执的 id: 平台给的 id/name 优先, 没有就按地址现造一个, 否则
-        -- 平台那头对不上是哪一条
-        local rid = dkey
-        if type(rid) ~= "string" or rid == "" then rid = "r" .. tostring(addr or 0) end
-        if it.values and type(it.values) == "table" and addr then
-            local vals = {}
-            for _, v in ipairs(it.values) do
-                local n = dnum(v)
-                if not n then n = 0 end
-                vals[#vals + 1] = n
-            end
-            local okw = poll.enqueue_write({ slave = slave, addr = addr, values = vals })
-            if okw then nok = nok + 1 else nfail = nfail + 1 end
-            results[#results + 1] = { id = rid, value = okw and #vals or nil }
-        elseif addr then
-            local v = dnum(it.value or it.val or it.data)
-            if v then
-                local okw = poll.enqueue_write({ slave = slave, addr = addr, value = v })
-                if okw then nok = nok + 1 else nfail = nfail + 1 end
-                results[#results + 1] = { id = rid, value = okw and v or nil }
-            else
-                nfail = nfail + 1
-                results[#results + 1] = { id = rid, value = nil }
-                log.warn("iot", "write item bad value:", tostring(dkey))
-            end
-        else
-            nfail = nfail + 1
-            results[#results + 1] = { id = rid, value = nil }
-            log.warn("iot", "write item unresolvable:", tostring(dkey))
-        end
-    end
-    -- ok 只代表"入队成功"，不是"已发到总线"：enqueue_write 是异步的，
-    -- 真正发送由 poll_task / worker 完成，结果看 R:STAT 的 write.done/wfail。
-    -- 不能再写成 "downlink write: ok=N" —— 现场看到这句会以为写成功了，
-    -- 而实际可能还压在队列里
-    log.info("iot", string.format("downlink write: queued=%d rejected=%d", nok, nfail))
-    return results
-end
-
--- SN 归属过滤（文档"订阅关系" + "{targetSN} = 网关 SN 或其子设备 SN"）：
--- 下行 topic 末段必须等于本机 SN 或 {gwSn}-{n}。
--- 同 broker 上多台网关时会收到别人的指令，不过滤就是拿别人的指令写本地寄存器。
--- 一条例外，会导致合法下行被静默丢弃，必须放行：
---   非 /sys/thing/ 命名空间：用户自己配的订阅 topic，不在 V3 契约内
-local function claim_ok(topic)
-    if type(topic) ~= "string" then return true end
-    if topic:sub(1, 11) ~= "/sys/thing/" then return true end
-    local did = cur_did()
-    if not did then return true end
-    local last = topic:match("([^/]+)$")
-    if not last then return false end
-    if last == did then return true end
-    -- 子设备形态：{gwSn}-{nodeIndex}，如 11802026092600016-1
-    return last:sub(1, #did + 1) == (did .. "-")
-end
-
--- 拉取握手是否正在进行（connecting/helloing/waiting）。
--- 必须定义在 handle_downlink 之前：Lua 的 local 是词法作用域，
--- 在函数体里引用后面才声明的 local 会变成全局查找，运行时拿到 nil 直接崩
-local function pulling()
-    local st = S.pull.state
-    return st == "connecting" or st == "helloing" or st == "waiting"
-end
-
--- 平台主动重新下发配置（前端没点拉取，设备也没在等）。
--- 判据就是 payload 里有 configSnapshot：这是 D1 快照的独有字段，
--- 拉取成功后自动落盘并生效（用户要求：不再等前端「保存配置」确认）。
--- 放在设备侧而不是前端侧，是为了让前端不在线时也生效——平台主动重推
--- 走的是同一条路径，靠前端的话没开串口就永远不落地。
---
--- 三道安全边界（少一道就是把现场设备交给平台随便改）：
---   ① normalize_poll 不过就整个不落盘，走 fail，skipped 明细照旧带回
---   ② interval_ms / timeout_ms 取设备当前值，平台再怎么下发也不改轮询节奏
---   ③ 打一行醒目的前后对比日志，否则现场无法追溯"配置什么时候被谁改的"
-local function auto_apply(r)
-    if not r or not r.poll then return false, "无可应用的配置" end
-    local n, nerr = cfgstore.normalize_poll(r.poll)
-    if not n then return false, "配置不合法: " .. tostring(nerr) end
-    -- 平台不给轮询节奏：保留设备自己的 interval/timeout。base 取 ds_pull
-    -- 而不是 ds_poll —— 平台配置落自己的槽，手动配的那份寄存器表不许被
-    -- 覆盖掉(两个模式各用各的，见 lua/README.md 配置来源隔离)
-    local base = cfgstore.load_pull()
-    n.interval_ms = base.interval_ms
-    n.timeout_ms = base.timeout_ms
-
-    local before = { slave = base.slave, baud = base.baud, regs = #(base.regs or {}) }
-    -- 2026-11-20: 先在 n 上【原地】归一化, 再落盘 —— 和 W:CFINISH 的
-    --   commit_config 同一条路。两个理由:
-    --   1) 落盘走 _norm 口, 不再在 save_pull 内部把 60 行造第二遍;
-    --   2) 下面 apply_cfg(n) 交给 poll 的必须是紧凑行(165B/行),
-    --      否则平台档的 60 点还是 350B/行, 等于这条路径没吃到紧凑行的便宜
-    local nr, nerr = cfgstore.normalize_poll(n, true)
-    if not nr then return false, "配置非法: " .. tostring(nerr) end
-    n = nr
-    local ok, serr = cfgstore.save_pull_norm(n)
-    if not ok then return false, "落盘失败: " .. tostring(serr) end
-
-    local pe = get_poll()
-    if pe then
-        -- 只有拉取档才让平台配置立即生效。跑手动档时 ds_pull 只是存着备用，
-        -- 一旦这里 apply_cfg/start, 手配的那套就被顶掉, 而用户根本没切档
-        -- (两个模式各用各的槽, 见 lua/README.md 配置来源隔离)
-        if poll_slot() == "pull" then
-            -- 串口参数变了才值得重启轮询任务；只换寄存器表时 apply_cfg 就够了，
-            -- 重启会硬断一次正在进行的 Modbus 事务
-            if pe.needs_restart(n) then
-                if pe.is_running() then
-                    pe.stop()
-                    pe.apply_cfg(n)
-                    pe.start("pull")
-                else
-                    -- 37-fix: needs_restart=true 但 poll 没起来 (34-fix 让
-                    --   切 platform 时 ds_pull 空就不起), apply_cfg 后必须
-                    --   兜底 start, 否则 R:REG 永远空, poll 也不真起
-                    pe.apply_cfg(n)
-                    pe.start("pull")
-                end
-            else
-                pe.apply_cfg(n)
-                -- 37-fix: needs_restart=false 但 poll 没起来 (用户切 platform
-                --   时 ds_pull 空, 34-fix 不起; 平台随后推了一样的 baud/slave),
-                --   也得兜底 start
-                if not pe.is_running() then pe.start("pull") end
-            end
-        end
-    end
-
-    S.autosaved = true
-    S.autosave_at = os.time()
-    S.autosave_regs = #n.regs
-    log.info("iot", string.format(
-        "pullcfg 自动保存并生效: 寄存器 %d->%d, slave %d->%d, baud %d->%d, msgId=%s",
-        before.regs, #n.regs, before.slave or 0, n.slave or 0,
-        before.baud or 0, n.baud or 0, tostring(S.pull.msg_id)))
-    return true
-end
-
--- U6 应用回执。必须声明在 recv_push / auto_apply / pull_step 之前：
--- pcall(reply_config) 传的是【已声明的函数对象】，声明在后等于捕获 nil，
--- 回执静默不发——平台会一直重推，而且没有任何报错。
--- 只回一次（p.replied 去重）；msgId 与 D1 下发包里的一致，平台据此核销。
--- 现在拉取成功即自动保存生效，所以回执也跟着自动发，不需要用户点保存。
 local function reply_config()
     -- 新协议: 落盘后只需发一句 config.report(链路层会带最新 revision);
     -- 配置回执(result)由 vkboxlite_link 在 apply 后自己发。
@@ -2008,164 +1383,20 @@ local function reply_config()
         if lk then lk.request_report() end
         return true
     end
-    local p = S.pull
-    if p.replied then return true end
-    if not p.msg_id or p.msg_id == "" then return true end
-    if not S.connected or not S.client then return false, "MQTT 未连接" end
-    local did = cur_did()
-    if not did then return false, "无 SN" end
-    local topic = string.format(cfg.PLATFORM_REPLY_TOPIC, did)
-    -- message 用拉取结果里的那句话: 空快照时写 "config applied" 是撒谎,
-    -- 平台侧核销记录会看着像真配了一份
-    local body = string.format(
-        '{"msgId":%s,"code":200,"message":%s,"status":"ok","appliedTs":%d}',
-        MqttUtil.jstr(p.msg_id), MqttUtil.jstr(p.msg ~= "" and p.msg or "config applied"), os.time())
-    log.info("iot", "config/reply " .. topic .. " " .. body)
-    local ok, err = pub(topic, body, 1)
-    if not ok then return false, err end
-    p.replied = true
-    S.replied = S.replied + 1
+    -- ⚠️ 2026-12: 老平台的 U6 回执(/sys/thing/gw/config/reply)删了 ——
+    --   它核销的是平台 config/get 快照的 msgId, 那条链路整个退役。
+    --   manual 档没有"平台配置"可回执, 返回 true 让调用方(W:CFG 落盘后)
+    --   别把它当失败。
     return true
 end
 M.reply_config = reply_config
 
--- configSnapshot 判据/设备侧落地原因见 handle_push_payload 上头那段。
--- REPORT/WRITE/裸值都不带它, 不可能误判。
--- 塞进拉取结果槽位以 done 态呈现, 前端复用回填渲染
-local function recv_push(t, payload)
-    local pc = get_pullcfg()
-    if not pc then
-        S.push_err = "pullcfg 未加载(该档位不应收到配置推送)"
-        log.warn("iot", "push ignored: pullcfg not loaded")
-        return false
-    end
-    local r, err = pc.parse_snap(t, t.configSnapshot)
-    if not r then
-        S.push_err = tostring(err)
-        -- 原始报文必须打出来: 解析失败只说"哪个字段不对", 不说了收到什么,
-        -- 现场照着改不了。整包打, 不占多少日志
-        log.warn("iot", "push parse fail: " .. tostring(err) .. " body=" .. tostring(payload))
-        return false
-    end
-    S.push_err = nil
-    -- 空快照 = 平台侧没有配置(sniff 互斥守卫), 与拉取链路同一套收尾方式：
-    -- 按成功算 + 回执。不回执平台就每 1s 重推一次同一份空包
-    if r.empty then
-        S.pull.state = "done"
-        S.pull.src = "push"
-        S.pull.seen = os.time()
-        S.pull.msg = "平台未下发配置，本地嗅探自建生效"
-        S.pull.result = nil
-        S.pull.msg_id = r.msg_id
-        S.pull.replied = false
-        pcall(reply_config)
-        S.push_n = S.push_n + 1
-        log.info("iot", "push recv empty snapshot, 平台无配置, msgId=" .. r.msg_id)
-        return true
-    end
-    S.pull.state = "done"
-    S.pull.src = "push"
-    S.pull.seen = os.time()
-    S.pull.msg = "平台重新下发"
-    S.pull.result = r
-    S.pull.msg_id = r.msg_id
-    S.pull.replied = false
-    -- 与前端拉取完全同一套语义：解析成功就自动保存并回执。
-    -- 平台点了「重新下发」期望的就是立即生效，再要人去开软件确认就没意义了
-    local aok, aerr = auto_apply(r)
-    if aok then
-        S.pull.msg = "平台配置已自动保存生效"
-        pcall(reply_config)
-        S.push_n = S.push_n + 1
-        log.info("iot", string.format("push recv msgId=%s regs=%d skipped=%d (已自动保存)",
-            r.msg_id, #(r.poll.regs or {}), #(r.skipped or {})))
-    else
-        S.push_err = "自动保存失败: " .. tostring(aerr)
-        S.push_n = S.push_n + 1
-        log.warn("iot", string.format("push recv msgId=%s 但自动保存失败: %s", r.msg_id, tostring(aerr)))
-    end
-    return aok
-end
-
--- 只被本文件的 task_main 调用(收到 MQTT 下行时转进来)，不外泄
-local function handle_downlink(topic, payload)
-    if not claim_ok(topic) then
-        log.info("iot", "downlink dropped, not ours: " .. tostring(topic))
-        return
-    end
-    -- 平台配置下发与业务指令下行默认共用同一 topic
-    -- (/sys/thing/gw/config/get/{sn}), 不能一见这个前缀就当配置包收下,
-    -- 否则 REPORT/WRITE 指令全被吞掉。
-    -- 只有拉取状态机正在 waiting 时才当配置包; 其余情况按普通指令解析。
-    if type(topic) == "string" and topic:find("/gw/config/get/", 1, true) then
-        if S.pull.state == "waiting" then
-            log.info("iot", string.format("pullcfg recv topic=%s len=%d body=%s",
-                topic, #tostring(payload), tostring(payload)))
-            S.pull_payload = payload
-            return
-        end
-        log.info("iot", "downlink on get topic, pull idle -> parse as cmd")
-    end
-    if not json then return end
-    local ok, t = pcall(json.decode, payload)
-    if not ok or type(t) ~= "table" then return end
-    -- 平台手动重新下发：前端没在等，但这包就是新的 configSnapshot。
-    -- 以前这里一路走到最后，既不是 REPORT/WRITE 也没有 items/value，
-    -- 于是【什么都不发生】——平台以为发了、设备什么都没干，且无任何日志
-    if type(t.configSnapshot) == "table" then
-        if pulling() then
-            -- 握手中（ connecting/helloing ）到达：这就是要找的响应，
-            -- 寄存下来，等状态机走到 waiting 立刻消费掉。
-            -- 直接当 push 处理会把 state 改成 done、把握手掐断，
-            -- 用户点了「拉取配置」却拿到一份可能是旧的推送
-            S.pull_payload = payload
-            log.info("iot", string.format("push during handshake(%s), parked len=%d",
-                S.pull.state, #tostring(payload)))
-            return
-        end
-        recv_push(t, payload)
-        return
-    end
-    local cmd = t.cmd and t.cmd:upper() or nil
-    if cmd == "REPORT" or cmd == "READALL" then
-        S.dirty = true
-        pubsched.changed("prop")   -- 12-fix-4: 平台点名要数据 → 置脏(节奏仍走闸门)
-        return
-    end
-    -- 回执一律走 func_reply(returns 的第一个值就是 per-item 结果)。
-    -- 每个分支都要发: 平台按收到的回执核销指令, 漏一个分支那类指令就永远
-    -- 停在 "已下发未执行", FunctionLog 里看不到结果
-    if cmd == "WRITE" and type(t.items) == "table" then
-        func_reply(downlink_write(t.items))
-        return
-    end
-    if t[1] and type(t[1]) == "table" then
-        func_reply(downlink_write(t))
-        return
-    end
-    if t.items and type(t.items) == "table" then
-        func_reply(downlink_write(t.items))
-        return
-    end
-    if t.value or t.values or t.val or t.data then
-        func_reply(downlink_write({ t }))
-        return
-    end
-    -- 走到这里说明报文形状一个都不认识。以前是静默 return，平台以为发了、
-    -- 设备什么都没干、日志一片空白 —— 现场只能靠猜。至少把收到的原文打出来
-    log.warn("iot", "downlink unrecognized, no action: " .. tostring(payload))
-end
-
--- 平台配置拉取状态机。
--- W:PULLCFG 只置状态并立即应答; 握手跑在 task_main 协程里(那里才能 sys.wait)。
-local function pull_active() return pulling() end
-
--- 拉取是否正在进行(connecting/helloing/waiting)。导出给 W:PULLCFG 判重:
--- pull_start() 对"已在拉取中"改成返回 true, 调用方就分不出是新一轮
--- 启动还是复用旧的一轮, 判重只能由它自己来
+-- ⚠️ 2026-12: 老平台的拉取状态机(connecting/helloing/waiting)整段退役,
+--   所以【任何档都没有"正在拉取"这回事】了 —— platform 档靠 config.report
+--   + config.apply, 不等快照; manual/sniff 不连平台。
+--   保留这个接口是因为 cmd.lua 的 W:PULLCFG 用它判忙。
 function M.pulling()
-    if lane() == "platform" then return false end
-    return pulling()
+    return false
 end
 
 -- 不要求 MQTT 已连上: 只要配好服务器地址/端口, 设备自己去连, 连上再握手。
@@ -2234,32 +1465,14 @@ function M.pull_start()
         S.pull.result = nil
         return true
     end
-    -- sniff/idle 档: 老平台的拉取协议已退役, 这里不连任何 broker。
+    -- sniff/idle/manual 档: 老平台的拉取协议已退役, 这里不连任何 broker。
     --   (sniff 以前会向平台报拓扑, 现在没有等价协议 —— 保持"不连"最省事)
-    if lane() == "off" then
-        S.pull.state = "done"
-        S.pull.msg = "该档不连平台"
-        return true
-    end
-    -- 已在拉取中就直接当成功: 调用方主要是 ctrl.switch_mode, 它不该因为
-    -- "重复请求"就把整个切模式判失败。W:PULLCFG 那边自己先查 busy 再调
-    if pull_active() then return true end
-    if not get_topic() then return false, "无 SN" end
-    local c = mqttcfg.load()
-    if not c.host or c.host == "" then return false, "请先配置 MQTT 服务器地址" end
-    if not c.port or c.port < 1 or c.port > 65535 then return false, "请先配置 MQTT 端口" end
-    S.pull = {
-        state = "connecting", msg = "", result = nil,
-        deadline = os.time() + math.floor(cfg.PULL_CONNECT_MS / 1000),
-        msg_id = nil, replied = false,
-        -- hello 发送失败的重发计数(见 pull_step 的 helloing 分支)。
-        -- 放在 pull 状态里而不放 S: 一轮拉取结束它就跟着作废, 不会把上一轮的
-        -- 失败计数带给下一轮
-        hello_try = 0,
-    }
-    -- 未连上时打断退避等待, 让 task_main 立刻重连, 不必等下一个周期
-    if not S.connected then M.kick() end
-    return true
+    -- ⚠️ manual 也走这条: 手动档连的是用户自己的 broker, 平台那套
+    --   config/get 已经没了。返回 false 而不是 true, 让 W:PULLCFG 如实
+    --   回失败(前端在 platform 档才用这个按钮, 手动档点不到)。
+    S.pull.state = "done"
+    S.pull.msg = "该档不拉平台配置"
+    return false, "该档不拉平台配置(旧协议已退役)"
 end
 
 function M.pull_status()
@@ -2275,37 +1488,22 @@ function M.pull_status()
             mqtt = { pub = st.host, sub = st.port },
         }
     end
-    local p = S.pull
-    local r = { state = p.state, msg = p.msg }
-    if p.result then
-        r.poll = p.result.poll
-        r.skipped = p.result.skipped
-        r.renamed = p.result.renamed
-        -- 只带发布/订阅两个 topic 成品给前端回显(手动档填输入框)。
-        -- 另外 3 条 gw 下行订阅是设备端固定常量, 前端没有对应输入框
-        local prof = mqttcfg.profile(device_id())
-        r.mqtt = {
-            pub = prof and prof.pub, sub = prof and prof.sub,
-        }
-    end
-    -- 回执状态单独给：前端据此提示"已回执"还是"平台还在重推"
-    r.msg_id = p.msg_id
-    r.replied = p.replied
-    -- src/seen/autosaved：前端据此把提示语从"已拉取待保存"换成
-    -- "已自动保存生效"，并显示是哪来的、什么时候落的
-    r.src = p.src or "pull"
-    r.seen = p.seen
-    r.autosaved = S.autosaved
-    r.autosave_at = S.autosave_at
-    r.autosave_regs = S.autosave_regs
-    r.push_n = S.push_n
-    r.push_err = S.push_err
-    return r
+    -- 非 platform 档: 没有拉取这回事了(老平台协议退役)。
+    --   仍回一个结构完整的表, 前端 R:PULLCFG 的解析路径不用改。
+    return {
+        state = "idle",
+        msg = "该档不连平台",
+        src = "none",
+        replied = 0,
+        push_n = 0,
+    }
 end
 
 -- U1 hello。payload 的 6 个字段照文档 V3 契约，另带两个自述字段。
--- 单独抽出来是因为有两个调用方：pull_step 的握手，以及 task_main 里 pollpull
--- 档的 30min 周期重发 —— 两处发的是同一帧，不应各写一份
+-- ⚠️ 2026-12: 老平台协议退役后, 现在只剩【手动档】还会发这一帧 ——
+--   进 manual 档时 ctrl 调 iot.hello() 发一次, 让用户自己的 broker 知道
+--   设备上线(老行为原样保留)。platform 档的"上线"是 node.register +
+--   config.report(vkboxlite_link), 不走这里。
 -- 返回 true, onboardingMode / false, err
 local function send_hello()
     if not S.client or not S.connected then return false, "未连接" end
@@ -2330,29 +1528,11 @@ local function send_hello()
     -- gateway_imei，空串和缺字段是两回事）。不一致会被拒 hello
     local dv = MqttUtil.imei(mobile)
     if dv == "" then dv = "unknown" end
-    -- ⚠️ hello-nodes (2026-11-02): hello 带 nodes(最多 20 个 property)。
-    --   平台侧收到 hello + nodes 后直接建档, 减少一次拓扑上报。
-    --   限制 20 个是为了控制 payload 大小(约 2KB), 避免 OOM。
-    --   剩余 property 走拓扑增量上报(已有逻辑)。
+    -- ⚠️ 2026-12: 原来 sniff 档的 hello 会带 nodes(调 build_topo 拼)。
+    --   老平台协议退役, sniff 不再连平台, build_topo 整段删了 —— 这条分支
+    --   没有存在意义。platform 档的"上线"由 node.register + config.report
+    --   承担(vkboxlite_link), manual 档按老行为发一帧不带 nodes 的 hello。
     local hello_nodes = nil
-    local hello_prop_ids = nil
-    if m == "sniff" then
-        -- 只有 sniff 档才带 nodes, platform/manual 档不带
-        -- platform 档从平台拉配置, 平台已知属性, 不需要 hello 带 nodes 建档
-        local parts, pids = build_topo(nil, TOPO_BATCH_SIZE)  -- 最多 TOPO_BATCH_SIZE 个 property
-        if parts and pids and #pids > 0 then
-            hello_nodes = parts
-            hello_prop_ids = pids
-        end
-    end
-    -- sniff 档如果 hello 不带 nodes, 延迟发送。
-    -- 原因: pub_blocked() 在波特率识别完成后即返回 false, 但 mon.infer().regs
-    --   可能还是空的(寄存器尚未推断出来)。这时发 hello 不带 nodes, 平台还得
-    --   等拓扑才能建档, 失去了 hello-nodes 一步到位的意义。
-    --   sniff 档 hello 必须带 nodes(要么不发, 等下一轮 task_main 再试)。
-    if m == "sniff" and not hello_nodes then
-        return false, "sniff 档等待寄存器推断完成"
-    end
     local body_parts = {
         '{"vendor":', MqttUtil.jstr(cfg.PLATFORM_VENDOR),
         ',"model":', MqttUtil.jstr(cfg.PLATFORM_MODEL),
@@ -2371,27 +1551,18 @@ local function send_hello()
     end
     body_parts[#body_parts + 1] = '}'
     local body = table.concat(body_parts)
-    log.info("iot", string.format("pullcfg hello topic=%s sn=%s imei=%s mode=%s body=%s",
+    log.info("iot", string.format("hello topic=%s sn=%s imei=%s mode=%s body=%s",
         topic, did, MqttUtil.imei(mobile), onboard, body))
-    -- 发送失败不能记 hello_at: 那是"本连接最后一次 hello 成功发送"的时间,
-    -- 记了失败这一次, task_main 的 30min 重发会从一个假起点起算
     local ok, err = pub(topic, body, 1)
     if not ok then return false, err end
-    -- 记【本连接内最后一次 hello 成功发送】的时间: task_main 靠它算 pollpull 档
-    -- 的 30min 重发。reset_state 里置 0 表示这个连接还没发过, 计时不起跑
+    -- 记一下"本连接最后一次 hello 成功发送"的时间, 供 R:STAT 排查用。
+    -- ⚠️ 2026-12: 原来还有"task_main 30min 周期重发"用它起算 —— 那个
+    --   周期重发跟老拓扑一起退役了, 现在只当时间戳。
     S.hello_at = os.time()
-    -- ⚠️ hello-nodes (2026-11-02): 记录 hello 里已发送的 property, 后续走拓扑增量
-    if hello_prop_ids then
-        S.topo_sent_props = S.topo_sent_props or {}
-        -- ⚠️ topo-batch-fix (2026-11-02): hello 带的 property 也要写进 ack,
-        --   否则 U4 过滤只认拓扑发过的, hello 那 20 个属性的数据永远发不出去。
-        --   特别是嗅探属性 <= 20 个时, 拓扑不会触发, 全靠 hello 建档 + ack。
-        S.topo_ack_props = S.topo_ack_props or {}
-        for _, id in ipairs(hello_prop_ids) do
-            S.topo_sent_props[id] = true
-            S.topo_ack_props[id] = true
-        end
-    end
+    -- ⚠️ 2026-12: hello-nodes 那套(topo_sent_props / topo_ack_props)删了 ——
+    --   它只在 hello 带 nodes 时才有内容, 而 sniff 档已经不发 hello 了。
+    --   U4 的 ack 过滤只对 sniff 生效(build_items 里 sniff_mode 才看 ack),
+    --   manual 档不受影响。
     return true, onboard
 end
 
@@ -2417,129 +1588,6 @@ function M.hello()
     return send_hello()
 end
 
-local function pull_finish(state, msg, result)
-    S.pull.state = state
-    S.pull.msg = msg
-    S.pull.result = result
-    -- 拉取结果已被前端看到 = 这条通知的使命完成，撤掉
-    if state == "done" then
-        S.push_err = nil
-    end
-    log.info("iot", "pullcfg", state, msg)
-end
-
-local function pull_step()
-    local p = S.pull
-    if p.state == "connecting" then
-        -- 实际建连由 task_main 的常规连接分支做, 这里只等, 避免两处同时
-        -- 建连建出两个 client 互相覆盖
-        if S.connected then
-            -- deadline 必须清零: 它还留着 connecting 态的"等连接"上限(+20s),
-            -- 不清的话 helloing 分支的"退避中就等着"会把第一次 hello 也当成
-            -- 退避期跳过, 用户白等一个 PULL_CONNECT_MS 才看到 hello 发出去
-            p.deadline = 0
-            p.hello_try = 0
-            p.state = "helloing"
-        elseif os.time() >= p.deadline then
-            local why = S.reject_reason or S.last_err or "超时"
-            pull_finish("fail", "MQTT 连接失败: " .. tostring(why))
-        end
-    elseif p.state == "helloing" then
-        -- pull_step 跑在 while 循环的连接判断之前(connecting 态要能在未连接
-        -- 时也走), 所以这里不能假定 S.client 还在: 同一轮循环里 refresh_subs
-        -- 发现模式变了订阅清单就 destroy_client() 把 client 抽走, 下一轮重进
-        -- 来时 state 已经是 helloing, 直接索引 nil 就是
-        -- "attempt to index a nil value (field 'client')", 整轮拉取被
-        -- pull_finish 判死、平台再也收不到 hello。退回 connecting 重等。
-        -- 不是空转: refresh_subs 只在清单真变时才抽一次, 重连后就位了
-        if not S.client or not S.connected then
-            p.state = "connecting"
-            p.deadline = os.time() + math.floor(cfg.PULL_CONNECT_MS / 1000)
-            return
-        end
-        -- 退避中(上一次发送失败定的重发时刻还没到)就等着, 不重发
-        if p.deadline > os.time() then return end
-        -- ⚠️ 12-fix-11 (2026-10-29): 原来写的是 local ok, onboard, err = send_hello()
-        --   —— 但 send_hello 只返回【两个】值(成功: true,onboarding模式;
-        --   失败: false,失败原因), 于是 err 永远是 nil, 日志里那句
-        --   "hello 发送失败: nil" 把真实原因(比如"识别未完成")吞掉了。
-        --   现在只接两个: 失败时 res 是原因, 成功时 res 是 onboarding 模式。
-        local ok, res = send_hello()
-        if not ok then
-            -- 按文档 1s/3s/9s 退避重发, 不立即判死: 发送失败多半是连接刚被
-            -- refresh_subs 抽走, 下一轮就好了。超过 3 次才报 —— 真连不上就该
-            -- 让用户看见, 无限重发等于把"平台连不上"藏起来
-            p.hello_try = (p.hello_try or 0) + 1
-            local bo = cfg.HELLO_BACKOFF_S[p.hello_try]
-            if not bo then
-                return pull_finish("fail", "hello 发送失败: " .. tostring(res))
-            end
-            p.deadline = os.time() + bo
-            log.warn("iot", string.format("hello 发送失败(%d/3), %ds 后重发: %s",
-                p.hello_try, bo, tostring(res)))
-            return
-        end
-        p.hello_try = 0
-        -- sniff 档的 hello 报的就是 sniff，平台明确不会推配置快照 —— 等也等不到，
-        -- 干等一个 PULL_TIMEOUT_MS 只会让前端显示"平台未下发配置(超时)"这种假故障。
-        -- hello 本身照发：它负责建/更新网关设备、回写 fw/hw/ip，与推不推配置无关。
-        -- 这里也不回 U6：没有收到 D1，没有 msgId 可核销
-        if res == "sniff" then
-            return pull_finish("done", "sniff 模式平台不下发配置，寄存器表用本地嗅探结果")
-        end
-        p.state = "waiting"
-        p.deadline = os.time() + math.floor(cfg.PULL_TIMEOUT_MS / 1000)
-    elseif p.state == "waiting" then
-        if S.pull_payload then
-            local payload = S.pull_payload
-            S.pull_payload = nil
-            local pc = get_pullcfg()
-            if not pc then
-                return pull_finish("fail", "pullcfg 未加载")
-            end
-            local r, err = pc.parse(payload)
-            if not r then
-                log.warn("iot", "pull parse fail: " .. tostring(err) .. " body=" .. tostring(payload))
-                return pull_finish("fail", tostring(err))
-            end
-            p.src = "pull"
-            p.seen = os.time()
-            p.msg_id = r.msg_id
-            p.replied = false
-            -- 空快照 = 平台侧没有配置(sniff 互斥守卫)。按成功收尾：不回执的话
-            -- 平台每 1s 重推一次同一份空包, 前端还会看到一条假的失败提示
-            if r.empty then
-                p.result = nil
-                p.msg = "平台未下发配置，本地嗅探自建生效"
-                pcall(reply_config)
-                return pull_finish("done", p.msg)
-            end
-            -- 用户要求：拉取成功即自动保存，不再等前端「保存配置」确认。
-            -- 落盘失败（配置不合法/存不下）不当成功：平台会继续重推，
-            -- 而设备留着的还是旧配置，此时报 fail 比假装成功好排查
-            -- 34-fix: 区分 "拉取失败" (网络/超时) 和 "拉到了但应用失败"
-            --   (配置不合法/存不下). 后者单独给 apply_fail 状态, 前端可
-            --   据此给用户更精确的提示 (用户卡在 "等下发" 时能知道是
-            --   平台配置有问题, 不是网络)
-            local aok, aerr = auto_apply(r)
-            if not aok then
-                return pull_finish("apply_fail", "拉取成功但配置不适用: " .. tostring(aerr))
-            end
-            -- 保存已生效 = 这套配置被现场认可，此刻回执 U6，平台据此停止重推
-            pcall(reply_config)
-            return pull_finish("done", "已自动保存生效" .. (#r.skipped > 0 and ("，忽略 " .. #r.skipped .. " 条") or ""), r)
-        end
-        if os.time() >= p.deadline then pull_finish("fail", "平台未下发配置(超时)") end
-    end
-end
-
--- 订阅清单变了就断开重刷。为什么必须放在这个循环里而不是只在 conack 算:
--- build_subs() 挂在 conack 上, 而切模式(set_manual 的 kick / 进 sniff 不
--- 调 iot)时设备是已经连着的, 不会自己重读一遍。而 ctrl 是"先切凭证档位
--- 再 poll.start()", set_manual 触发重连的那一刻 get_mode() 还是旧值
--- (它靠 poll/mon 的 is_running 推导), 连上来拿到的仍是旧清单。放这里每秒
--- 比一次, 一次 mode/凭证/SN 的错配都会被自动纠正, 不用给 ctrl 的每个
--- return 点补一句刷新
 local function subs_same(a, b)
     if not a or not b or #a ~= #b then return false end
     for i = 1, #a do
@@ -2578,7 +1626,6 @@ function task_main()
             local push = _G.cmd_push_infer
             if push then pcall(push) end
         end
-        if pull_active() then pcall(pull_step) end
         if not S.connected then
             if S.hold then
                 -- 上传/换配置窗口: 这一轮不试连(见 reset_state 里 hold 的说明)。
@@ -2677,20 +1724,15 @@ function task_main()
                 local h1, h2 = heap_info()
                 log.info("iot", "periodic trim+gc, heap total=" .. tostring(h1) .. " used=" .. tostring(h2))
             end
-            if S.recv_pending then
-                local rp = S.recv_pending
-                S.recv_pending = nil
-                pcall(handle_downlink, rp.topic, rp.payload)
-            end
             refresh_subs()
             local c = mqttcfg.load()
-            local pub_platform = should_pub_platform()
             local pub_meta = should_pub_meta()
-            local pub_topo = should_pub_topo()
-            -- U4 始终跑: manual 走用户 pub_topic, 自动档走 PLATFORM_PUB_TOPIC + -{n}
-            -- idle 模式由 publish() 内部 get_mode() 短路 (跟 should_pub_platform 一致),
+            -- U4 始终跑: manual 走用户 pub_topic
+            -- idle 模式由 publish() 内部 get_mode() 短路,
             -- collector.dataCache 残留历史数据不应当上送平台
-            -- U1/U2/U3/U5/U6/U7 受 pub_platform gate 管: idle/manual 全不发
+            -- ⚠️ 2026-12: pub_platform / pub_topo 两个闸门删了 —— 老平台的
+            --   U1/U2/U3/U5/U6/U7 那一整套(拓扑/keepalive/平台下行)退役,
+            --   task_main 现在只管 manual 档的 U4 + U2 meta + U3 资源。
             -- ⚠️ 12-fix-4 (2026-10-28): 节奏统一交给 pubsched。
             --   原来这里是:
             --     local due = false
@@ -2737,266 +1779,7 @@ function task_main()
             if pub_meta and (os.time() - (S.res_at or 0)) >= c.interval_s then
                 send_gw_res()
             end
-            -- U1/U5/U6/U7 + U2 拓扑 受 pub_platform gate 管: idle/manual 全不发
-            if pub_platform then
-                -- ⚠️ hello-order-fix (2026-11-02): hello 必须在拓扑之前发送。
-                --   平台侧需要 hello 来建档，拓扑是建档后的补充。
-                --   原来拓扑在 hello 之前发送，导致平台收到拓扑时还没建档。
-                --   现在把 hello 移到拓扑之前，确保顺序正确。
-                if S.hello_at == 0 and not pulling() then
-                    log.info("iot", "hello on connect, mode=" .. get_mode())
-                    pcall(send_hello)
-                elseif S.hello_at and S.hello_at > 0 and get_mode() == "platform"
-                    and not pulling()
-                    and (os.time() - S.hello_at) >= cfg.HELLO_RE_S then
-                    log.info("iot", "hello re-send (30min), mode=platform")
-                    pcall(send_hello)
-                end
-            -- U2 拓扑帧(带 nodes[]): 建子设备 + 绑定 + 物模型。签名没变就是子设备
-            --   清单没变, 平台那边的档还在, 不需要重建 —— 实测(2026-10-08)留了
-            --   个 60s 兜底重发, 平台一收到带 nodes 的 info/post 就重建模型并
-            --   回推 config/get, 形成"我们发拓扑 → 平台推配置 → 我们再发拓扑"
-            --   的闭环, 每 60s 一轮。兜底路径还不打日志, 现象是"sniff 档平台
-            --   不断下发模型配置", 难查
-            -- detect 跑完之前不发拓扑: 这期间 serial 参数还是上一轮的默认值
-            -- (9600), 发出去平台就按错波特率建一次模型, detect 完还得再重建 ——
-            -- 白推一次配置, 白占一次 info/post
-            -- 2026-10: 判据从"正在识别"升级成"识别未成功"(含兜底失败), 与
-            -- pub_blocked 同一口径
-            local sig = nil
-            local nodes_json = nil
-            local prop_ids = nil  -- topo-ack-filter: 拓扑里的属性 ID 列表
-            -- ⚠️ pcall 包一层 (2026-10): topo_sig → build_nodes → node_json 里
-            --   有大字符串拼接, 万一某次数据异常导致一次分配失败, 未捕获的话
-            --   直接把整个 task 掀了("not enough memory for buffer allocation"
-            --   → Lua VM exit → 设备重启)。包起来最多丢一次拓扑重发, 不至于重启
-            --
-            -- ⚠️ 11-fix (2026-10-27) 更正上面那条注释的假设: pcall 只拦得住
-            --   普通 Lua error, 拦不住 LuatOS 分配器级的 OOM fatal —— 真要防住
-            --   只能【少分配】, 也就是下面把 build_nodes 从每轮两次降到一次。
-            --   pcall 留着当普通 error 的兜底。
-            --
-            -- ⚠️ 12-fix-2 (2026-10-27): 拓扑【重建】节流 cfg.TOPO_REBUILD_MS。
-            --   build_nodes 每秒调一次, 每轮分配 ~14KB (infer 重建整张
-            --   推断表 + node_json 拼 JSON + 两次 concat)。
-            -- ⚠️ 12-fix-4 (2026-10-28): 拓扑的【重建】也并进统一闸门(30 秒)。
-            --   原来重建节流 5 秒, 但 sniff 档寄存器集一直在变 → 每 5 秒就重建
-            --   一次(~14KB) + 重发一次(平台收到 info/post 就重建模型 →
-            --   回推 config/get → 我们再发拓扑)。现场实测拓扑 posted 出现在
-            --   10:46:34 / 10:46:50 / 10:46:55 / 10:47:00 —— 平均 20 秒一帧,
-            --   每次都拖着平台重建一遍模型。
-            --   拓扑只是"建档"用的, 晚 30 秒被认出来完全无影响。
-            --
-            --   用 ready() 而不是 due(): 拓扑的"内容变了"要靠重建才能知道,
-            --   而重建本身很贵 —— 所以按时间闸门来, 而不是每轮都重建。
-            if pub_topo and not pub_blocked() then
-                if pubsched.ready("topo") then
-                    -- ⚠️ incr-topo (2026-10-30): 增量拓扑逻辑
-                    local cur_pids = {}
-                    local cur_slaves = {}  -- V2: 收集从机 ID
-                    local smap = cfgstore.alias_map()
-                    local mode = get_mode()
-                    if mode == "sniff" then
-                        local mtopo = monmod(true)   -- sniff 档: mon 必已加载
-                        for _, r in ipairs(((mtopo and mtopo.infer()) or {}).regs or {}) do
-                            local sa = smap["reg" .. tostring(r.addr or "")]
-                            local id = (sa and sa.id ~= "" and sa.id) or "reg" .. tostring(r.addr or "")
-                            cur_pids[id] = true
-                            if r.slave then cur_slaves[r.slave] = true end  -- V2
-                        end
-                        local pc = cfgstore.load_pull()
-                        for _, r in ipairs((pc and pc.regs) or {}) do
-                            local id, _ = prop_id_name(r)
-                            cur_pids[id] = true
-                            if pc.slave then cur_slaves[pc.slave] = true end  -- V2
-                        end
-                    else
-                        local c = active_cfg()
-                        if c and c.regs then
-                            for _, r in ipairs(c.regs) do
-                                local id, _ = prop_id_name(r)
-                                cur_pids[id] = true
-                            end
-                            if c.slave then cur_slaves[c.slave] = true end  -- V2
-                        end
-                    end
-                    local pid_list = {}
-                    for id in pairs(cur_pids) do pid_list[#pid_list + 1] = id end
-                    table.sort(pid_list)
-                    -- V2: 签名加入 slave 信息，从机变化时强制重建拓扑
-                    local slave_list = {}
-                    for s in pairs(cur_slaves) do slave_list[#slave_list + 1] = tostring(s) end
-                    table.sort(slave_list)
-                    local prop_sig = table.concat(pid_list, ",") .. "|slave=" .. table.concat(slave_list, ",")
-                    -- 2026-11-03: 诊断日志 - 追踪拓扑重建逻辑
-                    log.info("iot", "topo check: cur=" .. #pid_list .. " cached_sig=" .. tostring(S.topo_prop_sig and "yes" or "no") .. " sent_sig=" .. tostring(S.topo_sent_sig and "yes" or "no"))
-                    local need_rebuild = true
-                    if prop_sig == S.topo_prop_sig and S.topo_sent_sig then
-                        sig = S.topo_sent_sig
-                        prop_ids = S.topo_prop_ids
-                        need_rebuild = false
-                        log.info("iot", "topo skip: sig unchanged (cur=" .. #pid_list .. ")")
-                    else
-                        log.info("iot", "topo rebuild: sig changed (cur=" .. #pid_list .. ")")
-                    end
-                    if need_rebuild then
-                        -- ⚠️ 2026-11-03: 先算新增属性，再传给 topo_sig(only_ids)
-                        --   原来直接 pcall(topo_sig) 不带参数 → 构建全部属性（81 个）
-                        --   现在只构建新增的（通常 5-10 个），避免 OOM
-                        local new_props = {}
-                        local has_new = false
-                        if S.topo_sent_props then
-                            for _, id in ipairs(pid_list) do
-                                if not S.topo_sent_props[id] then
-                                    new_props[id] = true
-                                    has_new = true
-                                end
-                            end
-                        else
-                            -- 首次发送，全部算新增
-                            for _, id in ipairs(pid_list) do
-                                new_props[id] = true
-                            end
-                            has_new = true
-                        end
-                        if has_new then
-                            local ok, s, n, pids = pcall(topo_sig, new_props)
-                            if ok then
-                                sig = s
-                                nodes_json = n
-                                prop_ids = pids
-                                S.topo_at = os.clock()
-                                -- V2: topo_prop_sig 移到 all_batches_ok 成功后再更新
-                                S.topo_prop_ids = prop_ids
-                                log.info("iot", "topo rebuilt: props=" .. #pids .. " sig=" .. tostring(s))
-                                -- ⚠️ topo-batch (2026-11-02): 分批发送拓扑。
-                                --   把 new_props 按 TOPO_BATCH_SIZE 切分, 每批单独构建+发送。
-                                --   批次间隔 2 秒, 避免触发平台限流 + 给堆回收的时间。
-                                local new_list = {}
-                                for id in pairs(new_props) do new_list[#new_list + 1] = id end
-                                table.sort(new_list)  -- 排序保证分批顺序稳定
-                                local total_new = #new_list
-                                local batch_start = 1
-                                local batch_num = 0
-                                local all_batches_ok = true
-                                while batch_start <= total_new do
-                                    batch_num = batch_num + 1
-                                    local batch_end = math.min(batch_start + TOPO_BATCH_SIZE - 1, total_new)
-                                    local batch_ids = {}
-                                    for i = batch_start, batch_end do
-                                        batch_ids[new_list[i]] = true
-                                    end
-                                    -- 构建本批拓扑 (只包含 batch_ids 里的 property)
-                                    local batch_parts, batch_pids
-                                    local ok2, s2, n2, p2 = pcall(topo_sig, batch_ids)
-                                    if ok2 then
-                                        batch_parts = n2
-                                        batch_pids = p2
-                                    else
-                                        log.warn("iot", "batch " .. batch_num .. " topo_sig failed: " .. tostring(s2))
-                                        all_batches_ok = false
-                                        break
-                                    end
-                                    if batch_parts then
-                                        local pok, sent, e = pcall(send_topo, batch_parts)
-                                        if pok and sent then
-                                            S.topo_sent_props = S.topo_sent_props or {}
-                                            for _, id in ipairs(batch_pids) do
-                                                S.topo_sent_props[id] = true
-                                            end
-                                            -- U4 过滤：每批成功后更新 ack, 让该批的属性可以上报数据
-                                            S.topo_ack_props = S.topo_ack_props or {}
-                                            for _, id in ipairs(batch_pids) do
-                                                S.topo_ack_props[id] = true
-                                            end
-                                            log.info("iot", "topology posted (batch " .. batch_num
-                                                .. "): parts=" .. #batch_parts
-                                                .. " bytes=" .. topo.len(batch_parts)
-                                                .. " props=" .. #batch_pids
-                                                .. "/" .. total_new)
-                                        else
-                                            S.topo_fail_at = os.clock()
-                                            S.topo_fail_n = (S.topo_fail_n or 0) + 1
-                                            all_batches_ok = false
-                                            log.info("iot", "topology batch " .. batch_num .. " failed: "
-                                                .. tostring(e or sent))
-                                            break  -- 本批失败，停止后续批次
-                                        end
-                                    end
-                                    -- 2026-11-03: 每批发送后 GC，回收临时 JSON 字符串 (~2-4KB)
-                                    collectgarbage("collect")
-                                    batch_start = batch_end + 1
-                                    -- 批次间隔 2 秒 (还有下一批才等)
-                                    if batch_start <= total_new and sys then
-                                        sys.wait(2000)
-                                    end
-                                end
-                                -- 全部批次成功后更新签名和时间戳
-                                if all_batches_ok then
-                                    S.topo_sig = sig
-                                    S.topo_sent_at = os.clock()
-                                    S.topo_fail_at = nil
-                                    S.topo_fail_n = 0
-                                    S.topo_sent_sig = sig
-                                    S.topo_prop_sig = prop_sig  -- V2: 全部批次成功后才更新签名
-                                    pubsched.sent("topo")
-                                end
-                            else
-                                S.build_fail = (S.build_fail or 0) + 1
-                                log.warn("iot", "topo_sig failed, skip this round: " .. tostring(s))
-                            end
-                        else
-                            -- 没有新增属性，跳过重建
-                            need_rebuild = false
-                        end
-                    end
-                end
-            end
-            local backoff = math.min(10 * (3 ^ ((S.topo_fail_n or 1) - 1)), 60)
-            if S.topo_fail_at and (os.clock() - S.topo_fail_at) > backoff then
-                log.info("iot", "topology retry after " .. backoff
-                    .. "s backoff (fail_n=" .. (S.topo_fail_n or 0) .. ")")
-                S.topo_sig = nil
-                S.topo_fail_at = nil
-            end
-            end  -- if pub_platform end
 
-            -- 2026-11: sniff + 手动 MQTT 也要发拓扑。
-            --   should_pub_topo() 已返回 true (sniff 模式), 但拓扑发送在
-            --   if pub_platform 块内，手动 MQTT 时 pub_platform=false 进不去。
-            --   这里补一个独立块：sniff 模式 + 手动 MQTT 时发拓扑，让
-            --   S.topo_ack_props 被设置，U4 数据才能发出去。
-            if should_pub_topo() and mqttcfg.load().manual_on then
-                if pubsched.due("topo", cfg.TOPO_REBUILD_MS / 1000) then
-                    local sig, parts, pids = topo_sig()
-                    if sig and sig ~= S.topo_sig then
-                        local pok, sent, e = pcall(send_topo, parts)
-                        if pok and sent then
-                            S.topo_ack_props = S.topo_ack_props or {}
-                            for _, id in ipairs(pids) do
-                                S.topo_ack_props[id] = true
-                            end
-                            S.topo_sent_at = os.clock()
-                            log.info("iot", "topo posted (manual mqtt): props=" .. #pids)
-                        else
-                            S.topo_fail_at = os.clock()
-                            S.topo_fail_n = (S.topo_fail_n or 0) + 1
-                        end
-                    end
-                end
-            end
-            -- V1-4 拆分 (2026-11-06): 空拓扑保活（不带 nodes）
-            -- 与数据上报同周期（60s min / 180s fallback），确认设备在线
-            -- 带 nodes 的拓扑由事件触发（首次/新增），不受此间隔控制
-            if get_mode() ~= "idle" and pubsched.due("topo_keepalive", c.interval_s) then
-                local pok, sent, e = pcall(send_topo, nil, true)
-                if pok and sent then
-                    pubsched.sent("topo_keepalive")
-                    log.info("iot", "topo keepalive posted (empty)")
-                else
-                    log.warn("iot", "topo keepalive failed: " .. tostring(e))
-                end
-            end
             -- 12-fix-4: 每 30 秒一行结构普查(见 census() 上面的说明)
             if (os.clock() - (S.census_at or -1e9)) >= 30 then
                 S.census_at = os.clock()
@@ -3012,35 +1795,13 @@ function task_main()
                 S.lbs_at = os.time()
                 if r then S.lbs = r end
             end
-            -- hello 有【两个入口】, 不能只看 task_main 这一个:
-            --   入口 1: ctrl.lua:76 — 进 mode 时主动调 iot.hello() (manual 档会走这里)
-            --   入口 2: 下面这个 if — task_main 每轮循环的"连上后补发" (manual 不进)
-            -- 入口 1 失败 (进 mode 时 MQTT 还没连上) 才需要入口 2 补, 但 manual 的
-            -- 入口 2 永远 false, 意味着 manual 模式下如果切档时 MQTT 没连上, hello
-            -- 不会重发 —— 但 ctrl.lua:71-75 注释说明 manual 失败不回滚, 平台那头
-            -- 看不到不影响采集 (主职是采寄存器表), 也就无所谓
-            --
-            -- 放在 sys.wait 之后, 保证每轮循环只判一次、且不和本轮的上报挤在一起
-            -- 只对【非 idle 且非 manual】档走这个 if —— pub_platform 在 manual_on
-            -- 时返回 false, manual 档根本不会进 ① 也不会进 ②
-            --
-            -- ① 连接后补发。进模式那一刻 MQTT 往往还没连上(set_manual 刚触发
-            --    断开重连), ctrl 里那次 hello 是静默失败的。这里保证每个连接
-            --    至少发一次:
-            --      platform: 平台侧需要这个 hello + 后续拓扑/数据帧 auto-provision
-            --                补建档案, 收不到 hello 平台那头完全看不到设备上线
-            --      sniff:    也发一次, 是拓扑建档的前置
-            --    hello_at == 0 是 reset_state 里"这个连接还没发过"的语义, 正好复用
-            -- ② 只对 platform 档周期重发: 那是唯一"在等平台下发配置"的档。sniff 档
-            --    的 hello 发完就判完成, 没有"未拿到配置"这个状态; manual 档的 hello
-            --    由 ctrl 入口发, 这里 30min 重发不涉及 manual
-            --
-            -- 平台收到 hello 会重推 ConfigSnapshot, 由 recv_push 自动落盘 ——
-            -- 不走拉取状态机, 所以不影响前端正在显示的拉取结果, 也不需要用户
-            -- 再点一次「拉取配置」。这正是文档"未拿到配置前每 30min 重发"的用途:
-            -- 平台侧档案被重置/白名单到期时, 设备侧无从得知, 只靠上电那一次 hello
-            -- 会永久失联且没有任何报错
-            -- (hello 发送已移到拓扑之前，见 2230-2244 行)
+            -- ⚠️ 2026-12: 原来这里还有一段 hello 的"连接后补发"(每轮循环
+            --   判一次, 给 platform/sniff 档补一帧 hello)。那段代码在
+            --   if pub_platform 块里, 跟拓扑一起退役了:
+            --     platform 档的"上线"现在是 node.register + config.report
+            --       (vkboxlite_link 在连上后自己发);
+            --     sniff 档不再连平台;
+            --     manual 档的 hello 由 ctrl 进档时那次 iot.hello() 发。
         end
     end
 end
@@ -3196,7 +1957,11 @@ function M.status()
         -- 12-fix-4: 上报调度状态 —— 每个通道: 脏没脏 / 发了几次 /
         --   被闸门挡了多少次 / 距上次发送多少秒。前端和现场排查都靠它
         --   判断"上报是不是被 30 秒闸门挡住了"。
-        pub = pubsched.status(),
+        -- ⚠️ 2026-12: 这个键原来也叫 "pub", 和上面那个"生效发布 topic"撞了 ——
+        --   Lua 表构造子里重复键【后者覆盖前者】, 于是 s.pub 变成调度表,
+        --   前端 mqtt.js 的 (s.pub ? [s.pub] : []) 兜底就把一张表当 topic 显示。
+        --   改名 pub_sched, topic 那个键原样保留。
+        pub_sched = pubsched.status(),
         last_pub = S.last_pub,
         last_err = S.last_err,
         reject_reason = S.reject_reason,

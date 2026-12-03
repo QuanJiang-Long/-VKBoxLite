@@ -186,7 +186,10 @@ if pm and pm.is_running() then pm.stop() end
 
 
 local slot = SLOT[mode]
-if iot then pcall(iot.set_manual, mode == "manual") end
+
+
+
+if iot then pcall(iot.set_manual, mode == "manual", mode) end
 
 
 
@@ -320,7 +323,9 @@ if cfgstore and cfgstore.clear_alias then pcall(cfgstore.clear_alias) end
 
 
 
-if iot then pcall(iot.set_manual, false) end
+
+
+if iot then pcall(iot.set_manual, false, "sniff") end
 
 if mon.start(start_params) then
 

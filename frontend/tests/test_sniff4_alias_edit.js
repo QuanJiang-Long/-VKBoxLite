@@ -61,11 +61,18 @@ assertEq(/function M\.set_alias/.test(cfgLua), true,
 assertEq(/alias\s*=\s*\{ key = K_ALIAS/.test(cfgLua), true,
   'sniff-4: 别名表进了 SECTIONS (有 load_alias/save_alias)');
 
-// === 5. 生效链路: 别名要同时管住拓扑(U2)与数据(U4)与推断表 ===
+// === 5. 生效链路: 别名要同时管住数据(U4)与推断表 ===
 assertEq(/cfgstore\.alias_map\(\)/.test(iotLua), true,
   'sniff-4: iot.lua 用别名表');
-assertEq(/r\.pid/.test(iotLua), true,
-  'sniff-4: node_json 支持 pid/pname (拓扑属性用别名)');
+// ⚠️ 2026-12: 原来这里断言 iot.lua 里有 "r.pid"(U2 拓扑属性的 id 取别名)。
+//   老平台的拓扑拼串(prop_id_name/build_topo)整个退役了 —— 拓扑只存在于
+//   U2 帧里, 新协议没有这一帧, 所以 "r.pid" 这个写法也没了。
+//   别名现在只管两处: U4 数据项的 id/name(alias_map + build_items)，
+//   以及推断表的名字(attach_names 的顶层 names 表)。
+assertEq(/local function alias_map/.test(iotLua), true,
+  'sniff-4: iot.lua 有 alias_map (U4 上报项的 id/name 走别名)');
+assertEq(/amap\[k\]/.test(iotLua), true,
+  'sniff-4: build_items 用 alias_map 换 U4 的 id/name');
 // 12-fix-9: 名字不再挂到行上(那会给活着的行加第 9/10 个字段, 哈希槽 8→16,
 //   每行 203→363 字节), 改成顶层 names 表 —— 行一个字段都不加, 零复制。
 assertEq(/out\.names\s*=\s*names/.test(iotLua), true,

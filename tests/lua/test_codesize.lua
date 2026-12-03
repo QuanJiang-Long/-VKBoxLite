@@ -85,7 +85,6 @@ local MODS = {
     "bus/poll",
     "bus/ctrl",
     "iot/pubsched",
-    "iot/pullcfg",
     "iot/iot",
     "svc/cmd",
     "svc/guard",
@@ -121,10 +120,12 @@ for _, r in ipairs(rows) do
 end
 print(string.format("\n合计 %.1f KB (设备上代码 + 常量 ≈ 这个量级)", total))
 
--- sniff 档用不到却常驻的: 轮询引擎 + 平台配置拉取
+-- sniff 档用不到却常驻的: 轮询引擎
+-- ⚠️ 2026-12: iot/pullcfg 从这份账里删了 —— 老平台配置拉取模块整个退役,
+--   它的成本现在是 0(文件都没了), 不用再算进"白占"里。
 local sniff_unused = 0
 for _, r in ipairs(rows) do
-    if r.m == "bus/poll" or r.m == "iot/pullcfg" then
+    if r.m == "bus/poll" then
         sniff_unused = sniff_unused + r.kb
     end
 end

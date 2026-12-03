@@ -529,7 +529,7 @@ end
 `tests/lua/test_vkboxlite_link.lua` 覆盖：凭据往返、真报文 apply、幂等、失败回执、
 config.get、telemetry/node.register 的 topic+QoS。全仓 Lua 用例 **33/33 PASS**。
 
-### 11.3 下一步：换掉 iot.lua 的老协议（脚本区最大的一块）
+### 11.3 iot.lua 的老协议（脚本区最大的一块）—— **已删干净（12-03 晚）**
 
 外部对 iot 的调用面（改完必须保持）：
 `init / start / status / kick / hold / report_now / apply_cfg / pull_start /
@@ -537,15 +537,150 @@ pull_status / pulling / hello / reply_config / set_manual`（main / ctrl / cmd �
 
 | 老接口 | 新语义 |
 |---|---|
-| `hello()` | 发 `node.register` + `config.report` |
-| `pull_start()` | 请求一次 `config.report`（平台自行决定是否下发 apply） |
-| `report_now()` | 立即上发一轮 telemetry |
-| `apply_cfg()` / `set_manual()` | 兼容壳，直接返回 true |
+| `hello()` | platform 档 → `node.register` + `config.report`；manual 档 → 老 U1 hello 原样保留 |
+| `pull_start()` | platform 档 → 请求一次 `config.report`（平台自行决定是否下发 apply）；别的档 → 不连平台 |
+| `report_now()` | platform 档 → 立即上发一轮 telemetry；manual 档 → 立即发一轮 U4 |
+| `apply_cfg()` | 手动档的 W:MQTT 通路原样保留（存的是用户自己的 broker） |
 | `hold(on)` | 暂停/恢复上行（大保存窗口用） |
 
 **platform 连接参数（12-03 真机确认）**：`dz.voltkun.com:1883`、`ssl=false`，
 用户名/密码用 `vb_bind`（`gwc_...` + 32 位 secret）。8883/WSS 不用。
 
-预计 iot.lua 57K → 25K 上下，脚本区再省 ~30K，堆同量。
-老协议模块 `iot/topo.lua`、`iot/pubsched.lua`、`iot/pullcfg.lua`、
-`util/mqtt_util.lua` 随之退役（省 ~14K 脚本 + ~11K 堆）。
+#### 删掉了什么（iot.lua 3249 行 → 1942 行）
+
+| 删掉的东西 | 为什么能删 |
+|---|---|
+| `build_topo` / `topo_sig` / `send_topo` / `prop_id_name` | 老平台的 U2 拓扑帧（带 nodes）。新协议没有这一帧 —— 节点清单由 `node.register` 带 |
+| `iot/topo.lua`（模块） | 只被上面那几个用 |
+| `pull_step` / `pull_finish` / `auto_apply` / `recv_push` / `handle_downlink` / `downlink_write` / `claim_ok` / `func_reply` / `node_invoke_topics` | 老平台的配置拉取 + 下行（config/get、service/invoke、property/set、property/get） |
+| `iot/pullcfg.lua`（模块） | 只被上面那几个用 |
+| `build_subs()` 里那 5 条平台 topic | 新凭证的 ACL 只放行 `$vkbox/v1/...`；订老 topic 会被 broker 断连（1005） |
+| `should_pub_platform()` / `should_pub_topo()` | 只管老平台的 U1/U2/U3/U5/U6/U7 闸门 |
+
+**手动档保留了什么**：`publish()`（U4）、`send_meta()`（U2 meta）、
+`send_gw_res()`（U3 资源 + U5 阈值告警）、`send_hello()`（进 manual 档发一次）、
+MQTT 连接/订阅（只订用户自己的 `sub_topic`）、`build_items` 的别名映射。
+U4 的 ack 过滤只对 sniff 生效，manual 不受影响。
+
+#### 量到的省了多少（仿真器 64 位，dev 快照）
+
+| 口径 | 删之前 | 删之后 | 差 |
+|---|---|---|---|
+| `iot/iot` 一个模块 | 106.3 KB | **75.1 KB** | **-31.2 KB** |
+| 全仓我们自己的代码 | 477.1 KB | **432.5 KB** | **-44.6 KB**（含删掉的 topo/pullcfg 两个模块） |
+| 红线余量（红线 480 KB） | 2.9 KB | **47.5 KB** | +44.6 KB |
+
+prod 快照的脚本区（`prep_burn.ps1` 口径）：
+
+| 口径 | 删之前 | 删之后 |
+|---|---|---|
+| 源码 | 618.9 KB | **535.3 KB** |
+| 去注释后 | 259.8 KB | **228.1 KB** |
+| 估算编译值 | 205.5 KB | **180 KB** |
+
+脚本省 1K ≈ 堆省 1K（LuatOS 在 require 时把字节码装进 Lua 堆），
+所以这 -31K 模块体积在设备上大约等于 **-25K 堆余量**。
+
+#### 顺手修掉的两个真 bug
+
+1. **`SHARED_BUF` 作用域**：`local SHARED_BUF` 声明在 `build_items` **之后**，
+   Lua 的 local 从声明那行往后才可见 → `build_items` 里解析成**全局**
+   `SHARED_BUF`（nil）→ `attempt to index a nil value (global 'SHARED_BUF')`。
+   `publish()` 有 pcall 兜着，**现场表现只是"U4 不发了"**（日志里
+   `build_items failed`），根本看不出是作用域问题 —— 靠 `luac -l -l` 看到
+   `GETGLOBAL SHARED_BUF` 才定位到。现在块挪到 `build_items` 之前。
+2. **`R:STAT` 的 `pub` 键重名**：表构造子里 `pub` 出现两次（一次是"生效发布
+   topic"，一次是"上报调度状态"），Lua **后者覆盖前者** → `s.pub` 变成一张调度表，
+   前端 `mqtt.js` 的 `(s.pub ? [s.pub] : [])` 兜底就把表当 topic 显示。
+   调度那个改成 `pub_sched`。
+
+> 教训：改完固件用 `luac -l -l firmware/iot/iot.lua` 扫一遍 `GETGLOBAL`，
+> 跟改之前的列表做差 —— **多出来的全局名就是"删掉的 local 还有调用点"**，
+> 这是 Lua 里最容易漏的一类错（编译不报错，运行才炸）。
+
+---
+
+## 12. 固件侧落地现状（2026-12-03，`2adb140` / `9a872bf`）
+
+### 12.1 iot.lua 改成【双通道】
+
+`iot.start()` 现在只起**一个**协程 `lane_loop`，按 `lane()` 分流：
+
+| lane | 判据 | 跑什么 |
+|---|---|---|
+| `platform` | `ctrl.get_mode()` = platform（或 `S.plat_pending`） | `iot/vkboxlite_link.lua` 会话 + `platform_tick()` 按 `interval_s` 发 telemetry |
+| `manual` | `set_manual(true,"manual")` 写的 hint，或 mode=manual 且 `mqttcfg.manual_on` | 老 `task_main`（U4 → 用户自己的 broker） |
+| `off` | idle / sniff | 不连任何 broker（老平台协议已退役） |
+
+切档 1 秒内生效（`lane_loop` 每轮重新判 `lane()`）。`S.lane_hint` 只在
+`manual` 时写 —— 因为 **sniff 档也调 `set_manual(false)`**，只看 bool 分不清
+"要去平台"还是"只是把手动订阅清掉"。所以 `set_manual` 改成 `set_manual(on, mode)`，
+`mode` 由 `ctrl.switch_mode` 显式传（`ctrl.lua` 两处调用都改了）。
+
+### 12.2 凭证两套分开（这是本次最要紧的行为变化）
+
+- platform 档的连接参数**只**来自 fskv 的 `vb_bind`（`W:BIND` 写入），
+  不再读 `mqttcfg`；
+- `set_manual` **不再写 mqttcfg** —— 老实现切 platform 时会把 host/port 重置成
+  平台默认值、`mqttcfg.normalize` 又清掉手动档的 `user/pass`，
+  切回 manual 用户的 broker 就没了。现在两套凭证互不覆盖；
+- `W:MQTT`（手动档用户自己的 broker）通路**原样保留**。
+
+### 12.3 绑定：`W:BIND` / `R:BIND`
+
+| 命令 | 作用 |
+|---|---|
+| `W:BIND={json}` | 写绑定凭据（host/port/ssl/clientId/username/password/bindingId/nodeKey/credVer/nodeSn/slave）。设备端 `set_binding` 兼容 `pair_*.json` 的字段名（`secret`→password、`credentialVersion`→credVer、`url`→host，端口缺省 1883） |
+| `R:BIND` | 读绑定/会话状态（**不含 secret**） |
+
+入口有两条：
+
+- 前端 platform 档 → MQTT 子页 →「平台绑定」面板（粘 `pair_*.json` 全文 →
+  「写入绑定」）；新增 `frontend/tests/test_39_bind_platform.js`；
+- `tools/bind_probe.js`（命令行版）：`node tools/bind_probe.js --port COM12`，
+  读完 `.local/pair_<SN>.json` 自己拼 `W:BIND` + `W:MODE=platform`。
+  ⚠️ 它**不写** `W:BOOTMODE` —— 那条命令会把另一档的配置清掉。
+
+### 12.4 `config.apply` 落地链
+
+```
+平台 config.apply → vkboxlite_link.on_frame → 销毁 MQTT client → GC
+  → iot 的 platform_on_apply(parsed)
+      ├ poll.stop() + 两轮 GC
+      ├ vkboxlite.to_poll(parsed, 当前 ds_pull)
+      └ cmd.commit_config(poll 表)   ← 复用 W:CFG 同一条落盘路径（写 ds_pull + 起 poll）
+  → 回执 result（appliedVersion=targetVersion, actualRevision=baseRevision）
+  → 重连后补发 result + config.report
+```
+
+`actualRevision` 取下发包里的 `baseRevision`（探针实测平台认这个数），
+不是内容哈希。
+
+### 12.5 单测
+
+- Lua **32/32 PASS**（删掉 `test_topo.lua` —— 它测的是已经退役的 `iot/topo`；
+  新增：`to_poll` + `normalize_poll` 吃 60 点真报文、
+  `set_binding` 的 `url/secret/credentialVersion` 别名）；
+- 前端 **61/61 PASS**（新增 `test_39_bind_platform.js`；
+  `test_sniff4_alias_edit.js` / `test_34_empty_poll.js` 里断言老协议结构的
+  两条改成断言新结构）。
+
+---
+
+## 13. 还没做完的（按优先级）
+
+1. **真机没验过 platform 链路**：`W:BIND` → 连接 → 平台下发 60 点 → 回执，
+   这条链第一次跑是在这一版。烧 prod（无调试信息），先看 `R:STAT` 的堆余量，
+   再看 `R:BIND` 的 `connected`。
+2. **平台 `generation` 回执**：平台 `config-sync` 仍 `pending_remote /
+   lastAckedGeneration=0`。`config.apply` 里没有 `generation` 字段，
+   `result` 里我们只回 `appliedVersion/actualRevision`。要问平台：代次从哪走。
+3. **网关级物模型/上报服务还是空的**（`/devcom/gateway/config/2027` ③物模型
+   ④上报服务未配置），只有节点级点表。
+4. **sniff 档现在不连平台**（老协议退役，没有等价协议）。以后要做
+   "sniff 推断 → node.register"，在 `platform_tick` 里加一条即可。
+5. **手动档的 hello/meta/gw_res 还发老 topic**（`/sys/thing/...`）。用户自己的
+   broker 上没人订这些 topic，等于白发三帧。如果用户的手动 broker 恰好就是
+   dz.voltkun.com，会被新 ACL 断连（1005）—— 这种配置要跟用户说清楚。
+
+
