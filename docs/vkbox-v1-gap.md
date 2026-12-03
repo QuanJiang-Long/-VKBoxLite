@@ -262,6 +262,25 @@ prepare → status=applied code=OK，返回候选凭证：
 另外确认：**8883 上能不能用同一套候选凭证**（`gwc_...` / 32 位 secret）？
 票据只给了 WSS 地址，但账号体系可能是同一个 broker。
 
+### 1.9 真机实测（2026-12-03）：1883 明文可用，8883 不通
+
+新盒子（同款 Air780EP，卡正常）烧最小探针（`tools/portprobe_main.lua`，凭证取自
+`.local/pair_*.json`）直连平台 broker：
+
+| 目标 | 结果 |
+|---|---|
+| `dz.voltkun.com:1883` 明文，新凭证 `gwc_VL20061117001_v1` | **CONACK_OK，约 0.1s** |
+| `dz.voltkun.com:8883` 裸 TLS | 18s 后 `ERROR connect`（TCP -13），TLS 没起来 |
+
+结论：
+
+1. **设备端今天就能连平台**：host=`dz.voltkun.com`、port=**1883**、ssl=**false**，
+   用户名/密码用绑定凭证（`vb_bind`）。不需要 WSS，也不需要 8883。
+2. §9 的问题 1/2 关闭：8883 不是“本机网络被封”，是平台侧没开/不可达；但已经
+   不影响交付，1883 可用。
+3. 代价：1883 是**明文**，凭证和数据在 4G 链路上不加密。上线前仍建议向平台要
+   8883/TLS；设备侧只需换 `port`/`ssl` 两个常量。
+
 ---
 
 ## 2. topic 对照表
@@ -391,12 +410,10 @@ prepare → status=applied code=OK，返回候选凭证：
 
 ## 9. 必须找平台确认的 6 个问题（可直接复制）
 
-1. **8883 是否已开放？** 我们从开发机网络实测：TCP 能连，但 TLS1.2/TLS1.3 都 20 秒
-   收不到 ServerHello，明文 MQTT CONNECT 也无响应；443 的
-   `wss://dz.voltkun.com/mqtt` 正常（101）。请确认 8883 是没开、还是只对特定
-   SNI/IP 放行；我们也会换一个网络出口（手机热点）复测，排除本地封端口。
-2. **能否只用 8883（不用 WSS）？** 设备端 MQTT 库只支持裸 TCP/TLS，不支持 WebSocket。
-   如果必须 WSS，请给出设备侧可行方案（或确认 8883 修复时间）。
+1. ~~**8883 是否已开放？**~~ **已实测（12-03，真机 4G）**：8883 不可达（TCP -13）；
+   **1883 明文可用**，新凭证 CONACK_OK。设备侧改用 1883，此问题关闭。
+2. ~~**能否只用 8883（不用 WSS）？**~~ **已绕过**：设备直接用 1883 明文，
+   不需要 WSS 或 8883。安全上仍建议平台后续开 8883/TLS。
 3. ~~claim 端点返回 500~~ **已解决**：SN 备案后 claim 正常返回票据（12-02 实测）。
    （未备案的 SN 仍回 500「系统繁忙」而不是 `GATEWAY_NOT_REGISTERED`，属于错误码不规范，可选反馈。）
 4. ~~`node.register` 单节点 property 上限~~ **已测**：60 个 property 一条报文可以
@@ -525,6 +542,9 @@ pull_status / pulling / hello / reply_config / set_manual`（main / ctrl / cmd �
 | `report_now()` | 立即上发一轮 telemetry |
 | `apply_cfg()` / `set_manual()` | 兼容壳，直接返回 true |
 | `hold(on)` | 暂停/恢复上行（大保存窗口用） |
+
+**platform 连接参数（12-03 真机确认）**：`dz.voltkun.com:1883`、`ssl=false`，
+用户名/密码用 `vb_bind`（`gwc_...` + 32 位 secret）。8883/WSS 不用。
 
 预计 iot.lua 57K → 25K 上下，脚本区再省 ~30K，堆同量。
 老协议模块 `iot/topo.lua`、`iot/pubsched.lua`、`iot/pullcfg.lua`、
