@@ -473,13 +473,13 @@ LuaTools 数的是【编译后的脚本数据】，不是源码字节。同一�
 | `svc/cmd.lua` | 43K | R: 命令层，前端在用，不动 |
 | `bus/mon.lua` | 24K | 嗅探，惰性加载，不进 manual/platform 的堆 |
 | `cfg.lua` | 23K | 配置/紧凑行/分片，核心 |
-| `iot/vkbox.lua` | 12K | **新增**：$vkbox/v1 编解码（纯函数） |
+| `iot/vkboxlite.lua` | 12K | **新增**：$vkbox/v1 编解码（纯函数） |
 
 真正的减法只有堆（307192 池，idle 已用 ~273K）。LuatOS 在 require 时把字节码装进
 Lua 堆，所以**脚本省 1K ≈ 堆省 1K**（`test_codesize.lua` 量过：谁先 require 谁付全款）。
 砍脚本的唯一理由是为了省堆，不是为了 256K。
 
-### 11.1 已完成：`firmware/iot/vkbox.lua`（编解码，纯函数）
+### 11.1 已完成：`firmware/iot/vkboxlite.lua`（编解码，纯函数）
 
 | 能力 | 函数 | 备注 |
 |---|---|---|
@@ -494,12 +494,12 @@ Lua 堆，所以**脚本省 1K ≈ 堆省 1K**（`test_codesize.lua` 量过：�
 | topic | `topic(bindingId, ver, kind, extra)` | |
 | revision | `revision(rows)` | 5.1/5.3 都能跑的乘加哈希（不用 `~`） |
 
-单测 `tests/lua/test_vkbox.lua` 直接用真报文
+单测 `tests/lua/test_vkboxlite.lua` 直接用真报文
 `docs/samples/config-apply-node60.json`（11042B）断言：60 行、地址 0..59、
 uint16、串口 9600/8/1/N、设备 addr=1、targetVersion=1/baseRevision=12/takeover=true，
 以及两种形状兼容。全仓 Lua 用例 **32/32 PASS**。
 
-### 11.2 已完成：`firmware/iot/vkbox_link.lua`（接入层）
+### 11.2 已完成：`firmware/iot/vkboxlite_link.lua`（接入层）
 
 | 能力 | 接口 | 说明 |
 |---|---|---|
@@ -526,7 +526,7 @@ link.on_apply = function(parsed)   -- 由 iot.lua 注入
 end
 ```
 
-`tests/lua/test_vkbox_link.lua` 覆盖：凭据往返、真报文 apply、幂等、失败回执、
+`tests/lua/test_vkboxlite_link.lua` 覆盖：凭据往返、真报文 apply、幂等、失败回执、
 config.get、telemetry/node.register 的 topic+QoS。全仓 Lua 用例 **33/33 PASS**。
 
 ### 11.3 下一步：换掉 iot.lua 的老协议（脚本区最大的一块）

@@ -53,7 +53,7 @@ const LINE_END = ['\r\n', '\n'];
 // 注意：模拟器侧 uart31 需由固件占用（仓库里 sw 默认命令口是 VUART_0=32，
 // 32 在模拟器里被 GNSS mock 占用，联调前需在临时目录把 prov/cmd 的 UART_ID 改成 31）。
 const http = require('http');
-const SIM_PORT = Number(process.env.VKBOX_SIM_WEBC || 18921);
+const SIM_PORT = Number(process.env.VKBOXLITE_SIM_WEBC || 18921);
 const SIM_POLL_MS = 40;
 let sim = null;           // 模拟器会话 { timer, cursor, lastTs, chain }
 
@@ -332,13 +332,13 @@ function send(channel, payload) {
 
 app.whenReady().then(createWindow);
 
-// 自动化/联调: 设置 VKBOX_DOWNLOAD_DIR 后，「导出配置」直接落盘、
+// 自动化/联调: 设置 VKBOXLITE_DOWNLOAD_DIR 后，「导出配置」直接落盘、
 // 不弹系统保存对话框（无人值守跑 E2E 时对话框会卡住整个流程）。
 // 不设这个环境变量时行为完全不变（仍由用户选目录）。
-if (process.env.VKBOX_DOWNLOAD_DIR) {
+if (process.env.VKBOXLITE_DOWNLOAD_DIR) {
   app.whenReady().then(() => {
     const fs = require('fs');
-    const dir = process.env.VKBOX_DOWNLOAD_DIR;
+    const dir = process.env.VKBOXLITE_DOWNLOAD_DIR;
     try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {}
     session.defaultSession.on('will-download', (evt, item) => {
       try { item.setSavePath(path.join(dir, item.getFilename())); } catch (e) {}

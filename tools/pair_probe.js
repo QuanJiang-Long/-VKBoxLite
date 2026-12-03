@@ -6,7 +6,7 @@
 //   node tools/pair_probe.js --props 60      # node.register 带多少个点（默认 60）
 //   node tools/pair_probe.js --no-register   # 跳过 node.register
 //
-// 凭证落盘在 %TEMP%\vkbox_pair_<sn>.json（不进仓库）。
+// 凭证落盘在 %TEMP%\vkboxlite_pair_<sn>.json（不进仓库）。
 // 注意：activate 会把 SN 正式绑定到这套凭证。
 
 const https = require("https");
@@ -22,7 +22,7 @@ const SN = arg("--sn", "VL20061117001");
 const HOST = arg("--host", "dz.voltkun.com");
 const NPROPS = Number(arg("--props", "60"));
 const SKIP_REG = argv.includes("--no-register");
-const CRED_FILE = path.join(os.tmpdir(), "vkbox_pair_" + SN + ".json");
+const CRED_FILE = path.join(os.tmpdir(), "vkboxlite_pair_" + SN + ".json");
 
 const now = () => Math.floor(Date.now() / 1000);
 const rid = (p) => "rq-" + p + "-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);

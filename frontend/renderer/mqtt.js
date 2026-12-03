@@ -286,27 +286,27 @@ function renderMqttStatus() {
   // 22-fix: 手动档额外生效的 topic (U1 hello + U2 meta).
   // 24-fix: 平台档也加 (U1/U2/U3/U5/U6/U7 + D2/D2n/D3/D4, 共 10 条;
   //         D2 服务调用已改 service/invoke, D2n 是子设备级 {sn}-N).
-  //   走 topics.js 的 VKBoxTopics.manualExtraTopics / platformExtraTopics 拼.
+  //   走 topics.js 的 VKBoxLiteTopics.manualExtraTopics / platformExtraTopics 拼.
   //   sniff tab 的 2 条 D2/D2n 由 renderSnStatus 拼到 snStExtraTopics (见那头).
   //   用 id 后缀 'ExtraTopics' 区分 manual tab
   //   的 mMqStExtraTopics (m- 前缀) vs platform 的 pMqStExtraTopics.
   //   注: setKvPre 会把 className 整个重置, 会冲掉 <pre> 的 .kv-pre 样式,
   //   所以这里直接拿 el 操作, 保留 .kv-pre class.
-  if (window.VKBoxTopics) {
+  if (window.VKBoxLiteTopics) {
     const did = s.device_id || s.sn || '';
     const isManualTab = pre === 'm';
     const isPlatformTab = pre === 'p';
     let extras = [];
     let placeholder = '（无额外生效 topic）';
     if (isManualTab) {
-      extras = VKBoxTopics.manualExtraTopics(did);
+      extras = VKBoxLiteTopics.manualExtraTopics(did);
       placeholder = '（手动档无额外生效 topic）';
     } else if (isPlatformTab) {
       // s.sub_list = 设备回报的真实订阅清单 → D2n 那条显示真值(…-1)
-      extras = VKBoxTopics.platformExtraTopics(did, s.sub_list);
+      extras = VKBoxLiteTopics.platformExtraTopics(did, s.sub_list);
       placeholder = '（平台档无额外生效 topic）';
     }
-    const txt = extras.length ? VKBoxTopics.formatListAsLines(extras) : placeholder;
+    const txt = extras.length ? VKBoxLiteTopics.formatListAsLines(extras) : placeholder;
     const fullId = pre ? (pre + 'mqStExtraTopics'[0].toUpperCase() + 'mqStExtraTopics'.slice(1)) : 'mqStExtraTopics';
     const n = document.getElementById(fullId);
     if (n) {
@@ -372,8 +372,8 @@ function renderSnStatus(s, c, pubTopics) {
     //   s.sub_list = 设备回报的真实订阅清单 → D2n 那条显示真值(…-1),
     //   不再显示模板(…-N); 老固件没这个字段就退回模板
     const did = s.device_id || s.sn || '';
-    const extras = (window.VKBoxTopics && did)
-      ? VKBoxTopics.formatListAsLines(VKBoxTopics.platformExtraTopics(did, s.sub_list))
+    const extras = (window.VKBoxLiteTopics && did)
+      ? VKBoxLiteTopics.formatListAsLines(VKBoxLiteTopics.platformExtraTopics(did, s.sub_list))
       : '';
     // 不能走 setKv: 它会把 className 整个重置, 冲掉 <pre> 的 .kv-pre
     // 绿色样式 (m/p 档 mMqSt/pMqStExtraTopics 同款坑, 直接拿 el 操作)

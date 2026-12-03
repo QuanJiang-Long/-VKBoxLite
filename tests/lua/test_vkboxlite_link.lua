@@ -1,5 +1,5 @@
 --[[
-test_vkbox_link.lua —— $vkbox/v1 接入层单测（不连网、不碰真 flash）
+test_vkboxlite_link.lua —— $vkbox/v1 接入层单测（不连网、不碰真 flash）
 
 验什么:
   1. 绑定凭据: k=v 落盘/回读一致，密码里的 = 和数字形态不被吃掉；
@@ -9,7 +9,7 @@ test_vkbox_link.lua —— $vkbox/v1 接入层单测（不连网、不碰真 fla
   5. config.get → request 面的 config.report；
   6. telemetry 拼串与 publish 调用参数。
 
-跑法(仓库根):  tools\run_lua_tests.bat test_vkbox_link.lua
+跑法(仓库根):  tools\run_lua_tests.bat test_vkboxlite_link.lua
 ]]
 
 local fails = 0
@@ -35,7 +35,7 @@ local fake_fskv = {
 }
 local T = 1793600000
 
-local link = require "iot/vkbox_link"
+local link = require "iot/vkboxlite_link"
 link._set_deps({ fskv = fake_fskv, now = function() return T end })
 
 -- ---------- 1. 绑定凭据 ----------
@@ -159,4 +159,4 @@ if fails > 0 then
     print(string.format("FAIL: 共 %d 项", fails))
     os.exit(1)
 end
-print("[PASS] test_vkbox_link")
+print("[PASS] test_vkboxlite_link")

@@ -1,9 +1,9 @@
 --[[
-iot/vkbox_link.lua —— $vkbox/v1 接入层（MQTT 会话 + 协议动作）
+iot/vkboxlite_link.lua —— $vkbox/v1 接入层（MQTT 会话 + 协议动作）
 
-跟 iot/vkbox.lua 的分工：
-  vkbox.lua       纯编解码，不碰网络、不碰 flash，PC 上可直接单测；
-  vkbox_link.lua  会话/重连/下行分发/回执投递，把"要发什么"交给 vkbox 拼。
+跟 iot/vkboxlite.lua 的分工：
+  vkboxlite.lua       纯编解码，不碰网络、不碰 flash，PC 上可直接单测；
+  vkboxlite_link.lua  会话/重连/下行分发/回执投递，把"要发什么"交给 vkboxlite 拼。
 
 配对（claim/prepare/activate）不在这里：那是 HTTPS，PC 工具做更合适。
 设备只认一份【已写进 fskv 的绑定凭据】，由 W:BIND 下发（见 svc/cmd.lua）。
@@ -23,7 +23,7 @@ config.apply 的内存策略（跟 W:CBEGIN 保存大配置同一条思路）：
 ]]
 
 local util = require "util"
-local vkbox = require "iot/vkbox"
+local vkboxlite = require "iot/vkboxlite"
 
 local log = util.log()
 local M = {}
@@ -92,7 +92,7 @@ function M.save_binding(t)
     if not f then return false, "no fskv" end
     local ok, ret = pcall(f.set, K_BIND, s)
     if not ok or ret == false then
-        log.warn("vkbox", "fskv.set binding failed:", tostring(ret))
+        log.warn("vkboxlite", "fskv.set binding failed:", tostring(ret))
         return false, "fskv.set failed"
     end
     if f.save then pcall(f.save) end
@@ -169,10 +169,10 @@ end
 local function topics(b)
     local ver = b.credVer or 1
     return {
-        cmd = vkbox.topic(b.bindingId, ver, "command"),
-        result = vkbox.topic(b.bindingId, ver, "result"),
-        tele = vkbox.topic(b.bindingId, ver, "telemetry", b.nodeKey),
-        request = vkbox.topic(b.bindingId, ver, "request"),
+        cmd = vkboxlite.topic(b.bindingId, ver, "command"),
+        result = vkboxlite.topic(b.bindingId, ver, "result"),
+        tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
+        request = vkboxlite.topic(b.bindingId, ver, "request"),
     }
 end
 M.topics = topics
@@ -201,7 +201,7 @@ function M.apply(b, parsed, reqId)
     if ok then
         S.applied = S.applied + 1
         rev = tonumber(rev) or 0
-        res = vkbox.result(ctx, {
+        res = vkboxlite.result(ctx, {
             status = "applied", code = "OK",
             appliedVersion = parsed.targetVersion,
             actualRevision = rev,
@@ -211,13 +211,13 @@ function M.apply(b, parsed, reqId)
         pcall(M.save_binding, b)
     else
         S.failed = S.failed + 1
-        res = vkbox.result(ctx, {
+        res = vkboxlite.result(ctx, {
             status = "failed", code = "APPLY_FAILED",
             appliedVersion = tonumber(b.appliedVersion) or 0,
             actualRevision = tonumber(b.revision) or 0,
             detail = tostring(err),
         })
-        log.warn("vkbox", "config.apply failed:", tostring(err))
+        log.warn("vkboxlite", "config.apply failed:", tostring(err))
     end
     S.last_apply_id = reqId
     S.last_apply_res = res
@@ -247,10 +247,10 @@ function M.on_frame(topic, payload)
         if reqId and reqId == S.last_apply_id and S.last_apply_res then
             return t.result, S.last_apply_res, "dup"
         end
-        local parsed, perr = vkbox.parse_config_apply(payload)
+        local parsed, perr = vkboxlite.parse_config_apply(payload)
         if not parsed then
             S.failed = S.failed + 1
-            return t.result, vkbox.result({
+            return t.result, vkboxlite.result({
                 requestId = reqId or "", bindingId = b.bindingId,
                 credentialVersion = b.credVer or 1,
             }, {
@@ -272,9 +272,9 @@ function M.on_frame(topic, payload)
 end
 
 function M.report_frame(b)
-    return vkbox.envelope("config.report", {
+    return vkboxlite.envelope("config.report", {
         bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
-    }, vkbox.payload_config_report({
+    }, vkboxlite.payload_config_report({
         reportedRevision = tonumber(b.revision) or 0,
         appliedVersion = tonumber(b.appliedVersion) or 0,
     }))
@@ -307,14 +307,14 @@ local function on_event(cli, event, data, payload)
             local t = topics(b)
             local ok, err = pcall(function() cli:subscribe(t.cmd, 1) end)
             S.subscribed = ok and true or false
-            if not ok then log.warn("vkbox", "subscribe fail:", tostring(err)) end
+            if not ok then log.warn("vkboxlite", "subscribe fail:", tostring(err)) end
         end
         local sys = dep("sys", "sys")
-        if sys and sys.publish then pcall(sys.publish, "vkbox_up") end
+        if sys and sys.publish then pcall(sys.publish, "vkboxlite_up") end
     elseif event == "recv" then
         S.frame = { topic = data, payload = payload }
         local sys = dep("sys", "sys")
-        if sys and sys.publish then pcall(sys.publish, "vkbox_rx") end
+        if sys and sys.publish then pcall(sys.publish, "vkboxlite_rx") end
     elseif event == "disconnect" or event == "error" then
         S.connected, S.subscribed = false, false
         S.last_err = tostring(data)
@@ -427,7 +427,7 @@ function M._run()
                 S.tries = S.tries + 1
                 local w = S.backoff
                 S.backoff = math.min(S.backoff * 2, 300)
-                log.warn("vkbox", "reconnect in", w, "s:", tostring(S.last_err))
+                log.warn("vkboxlite", "reconnect in", w, "s:", tostring(S.last_err))
                 if sys then sys.wait(w * 1000) end
             end
         end
@@ -462,7 +462,7 @@ function M.kick()
     S.backoff = 1
     destroy()
     local sys = dep("sys", "sys")
-    if sys and sys.publish then pcall(sys.publish, "vkbox_rx") end
+    if sys and sys.publish then pcall(sys.publish, "vkboxlite_rx") end
 end
 
 -- ============================================================
@@ -478,7 +478,7 @@ function M.publish_telemetry(items, nodeKey)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
     local t = topics(b)
-    local json = vkbox.telemetry({
+    local json = vkboxlite.telemetry({
         bindingId = b.bindingId, now = now(),
     }, nodeKey or b.nodeKey, items)
     return M.publish_raw(t.tele, json)
@@ -488,7 +488,7 @@ function M.publish_node_register(rows, revision)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
     local t = topics(b)
-    local payload = vkbox.payload_node_register({
+    local payload = vkboxlite.payload_node_register({
         nodeKey = b.nodeKey,
         deviceName = b.nodeSn or b.nodeKey,
         commName = "rtu1",
@@ -496,8 +496,8 @@ function M.publish_node_register(rows, revision)
         rows = rows,
         revision = revision or b.revision or "",
     })
-    local topic = vkbox.topic(b.bindingId, b.credVer or 1, "request")
-    return M.publish_raw(topic, vkbox.envelope("node.register", {
+    local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
+    return M.publish_raw(topic, vkboxlite.envelope("node.register", {
         bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
     }, payload))
 end

@@ -60,8 +60,8 @@ GET  /api/uart31/console  → { ok, items:[{direction:"rx"|"tx", ts_ms, len, pay
 ## 3. 起前端
 
 ```powershell
-$env:VKBOX_SIM_WEBC = '18921'          # 模拟器 Web Console 端口
-$env:VKBOX_DOWNLOAD_DIR = "$env:TEMP\vkbox_dl"   # 可选：导出配置直接落盘，不弹系统保存框
+$env:VKBOXLITE_SIM_WEBC = '18921'          # 模拟器 Web Console 端口
+$env:VKBOXLITE_DOWNLOAD_DIR = "$env:TEMP\vkbox_dl"   # 可选：导出配置直接落盘，不弹系统保存框
 cd frontend; npm start
 ```
 
@@ -89,7 +89,7 @@ cd frontend; npm start
   `E/fs 文件加载失败 main.lua ... unexpected symbol near '<\239>'` 然后崩栈，
   写文件时务必 UTF-8 **无 BOM**。
 - **原生保存/选择文件框**：导出/导入走的是浏览器下载与文件选择框，
-  无人值守跑自动化时用 `VKBOX_DOWNLOAD_DIR` + CDP 的 `Page.setInterceptFileChooserDialog`。
+  无人值守跑自动化时用 `VKBOXLITE_DOWNLOAD_DIR` + CDP 的 `Page.setInterceptFileChooserDialog`。
 
 ## 6. 自动化跑一遍（可选）
 
@@ -99,7 +99,7 @@ cd frontend; npm start
 node tools\sim_e2e.js --webc 18921 --launch
 ```
 
-`--launch` 会自己拉起 Electron（带调试端口 + `VKBOX_DOWNLOAD_DIR`），
+`--launch` 会自己拉起 Electron（带调试端口 + `VKBOXLITE_DOWNLOAD_DIR`），
 依次跑：页面就绪 → 枚举 → 打开 → 读信息 → 读模式 → 切 manual → 读配置 →
 建测试点 → 存配置（W:CFG）→ 导出 JSON → 导入 JSON → 读实时值 → R:MEM →
 R:NET → R:MQTT → 切 sniff + 推断 → 切回 idle（验证复位）→ 还原配置 → 关串口 →

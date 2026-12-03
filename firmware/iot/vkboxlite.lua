@@ -1,5 +1,5 @@
 --[[
-iot/vkbox.lua —— $vkbox/v1 协议编解码 (纯函数, 不碰 mqtt / sys / 串口)
+iot/vkboxlite.lua —— $vkbox/v1 协议编解码 (纯函数, 不碰 mqtt / sys / 串口)
 
 为什么单独一个模块:
   ① 新协议的报文全是"拼字符串"。60 个点如果先建表再 json.encode,

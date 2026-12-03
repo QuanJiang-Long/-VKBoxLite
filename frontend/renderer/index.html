@@ -544,7 +544,7 @@ body.mq-manual .auto-only{display:none !important;}
                         <div class="kv"><b>生效发布</b><span id="mMqStPub">--</span></div>
                         <div class="kv"><b>生效订阅</b><span id="mMqStSub">--</span></div>
                         <!-- 22-fix: 手动档额外生效的 topic (U1 hello + U2 meta).
-                             走 topics.js 的 VKBoxTopics.manualExtraTopics(sn) 拼,
+                             走 topics.js 的 VKBoxLiteTopics.manualExtraTopics(sn) 拼,
                              只对 manual tab 显示 (platform/sniff 还有 U3/U5/U7 等,
                              一栏放不下, 等后续单独讨论) -->
                         <div class="kv kv-wide"><b>其他生效 Topic</b><pre id="mMqStExtraTopics" class="kv-pre">--</pre></div>
@@ -706,7 +706,7 @@ body.mq-manual .auto-only{display:none !important;}
                         <div class="kv"><b>生效发布</b><span id="pMqStPub">--</span></div>
                         <div class="kv"><b>生效订阅</b><span id="pMqStSub">--</span></div>
                         <!-- 24-fix: 平台档额外生效的 topic (U1/U2/U3/U5/U6/U7 + D2/D3/D4, 共 9 条).
-                             走 topics.js 的 VKBoxTopics.platformExtraTopics(sn) 拼.
+                             走 topics.js 的 VKBoxLiteTopics.platformExtraTopics(sn) 拼.
                              不含 mqStPub (U4) 和 mqStSub (D1) - 已在上面 2 行单独显示 -->
                         <div class="kv kv-wide"><b>其他生效 Topic</b><pre id="pMqStExtraTopics" class="kv-pre">--</pre></div>
                         <div class="kv"><b>已订阅</b><span id="pMqStSubed">--</span></div>

@@ -25,7 +25,7 @@ rem
 rem  Staging pitfall (.agent-memory oom-crash-2026-10-28): a stale
 rem  staging dir crashes the engine (observed again on 2026-11-13:
 rem  test_cmd_stat crashed on a reused staging, passed on a fresh
-rem  one) - so the staging %TEMP%\vkbox_lua_pc_test is rebuilt
+rem  one) - so the staging %TEMP%\vkboxlite_lua_pc_test is rebuilt
 rem  from scratch before EVERY simulator run.
 rem
 rem  Usage (repo root):  tools\run_lua_tests.bat [test_xxx.lua ...]
@@ -50,7 +50,7 @@ rem --- engine 2: LuatOS PC simulator ---------------------------
 set "SIMDIR=%~dp0..\.simulator\LuatOS_PC"
 set "SIM64=%SIMDIR%\luatos-pc-64bit.exe"
 set "SIM32=%SIMDIR%\luatos-pc.exe"
-set "SIM_STAGE=%TEMP%\vkbox_lua_pc_test"
+set "SIM_STAGE=%TEMP%\vkboxlite_lua_pc_test"
 if not exist "!SIM64!" if not exist "!SIM32!" (
     set "SIM64="
     set "SIM32="
@@ -90,8 +90,8 @@ exit /b 0
 
 :run_one
 rem %~1 = short test name (tests\lua\<name>.lua)
-set "ERRF=!TEMP!\vkbox_lua_err.txt"
-set "OUTF=!TEMP!\vkbox_lua_out.txt"
+set "ERRF=!TEMP!\vkboxlite_lua_err.txt"
+set "OUTF=!TEMP!\vkboxlite_lua_out.txt"
 if not defined LUA_CMD goto :no_plain
 "%LUA_CMD%" -e "package.path='firmware/?.lua;firmware/?/init.lua;'..package.path; dofile('tests/lua/%~1.lua')" >"!OUTF!" 2>"!ERRF!"
 if not errorlevel 1 (
@@ -154,7 +154,7 @@ set "RUNEXE=!SIM32!"
 goto :sim_common
 
 :sim_common
-set "SIMF=!TEMP!\vkbox_lua_sim_out.txt"
+set "SIMF=!TEMP!\vkboxlite_lua_sim_out.txt"
 call :stage_sim
 set "LUA_TEST=%~1.lua"
 pushd "!SIM_STAGE!"

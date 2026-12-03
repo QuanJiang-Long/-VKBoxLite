@@ -1,5 +1,5 @@
 --[[
-test_vkbox.lua —— $vkbox/v1 编解码单测
+test_vkboxlite.lua —— $vkbox/v1 编解码单测
 
 用【平台真报文】跑: docs/samples/config-apply-node60.json
   (2026-12-02 真机下发, 11037B, 节点级 60 点)
@@ -10,7 +10,7 @@ test_vkbox.lua —— $vkbox/v1 编解码单测
   2. 生成: node.register 60 点 ≈ 8.4KB, telemetry 60 条, result 回执, envelope 信封;
   3. 兼容: 网关级形状(deviceTSL / interfaceName / serialPort / parity:"none")也要能解析。
 
-跑法(仓库根):  tools\run_lua_tests.bat test_vkbox.lua
+跑法(仓库根):  tools\run_lua_tests.bat test_vkboxlite.lua
 ]]
 
 local fails = 0
@@ -27,7 +27,7 @@ local function ok(c, what)
     end
 end
 
-local vkbox = require "iot/vkbox"
+local vkboxlite = require "iot/vkboxlite"
 
 -- ---------- 真报文 ----------
 local body
@@ -56,7 +56,7 @@ if not body then
         '"addr":"1","tslName":"ts_point"}]},"deleteResourceIds":[],"takeover":true}}'
 end
 
-local p, err = vkbox.parse_config_apply(body)
+local p, err = vkboxlite.parse_config_apply(body)
 ok(p ~= nil, "解析失败: " .. tostring(err))
 if not p then os.exit(1) end
 
@@ -82,7 +82,7 @@ eq(p.devices[1] and p.devices[1].addr, "1", "设备从站地址")
 eq(p.devices[1] and p.devices[1].comm, "rtu__dev_ttyS1", "设备 comm")
 
 -- ---------- 生成 ----------
-local reg = vkbox.payload_node_register({
+local reg = vkboxlite.payload_node_register({
     nodeKey = "nk-1", deviceName = "从站1", commName = "rtu1",
     slaveAddr = 1, rows = p.props, revision = "rev-test",
 })
@@ -97,27 +97,27 @@ local items = {}
 for i = 1, 60 do
     items[i] = { id = "A" .. i, value = i * 1.5, sampledAt = 1793600000000 + i }
 end
-local tel = vkbox.telemetry({ bindingId = "b-1", now = 1000 }, "nk-1", items)
+local tel = vkboxlite.telemetry({ bindingId = "b-1", now = 1000 }, "nk-1", items)
 eq(select(2, tel:gsub('"quality":"good"', "")), 60, "telemetry 条数")
 ok(tel:find('"value":1.5', 1, true) ~= nil, "value 保留小数")
 ok(tel:find('"value":null', 1, true) == nil, "没有异常值")
 
-local res = vkbox.result({ requestId = "rq-1", bindingId = "b-1" },
+local res = vkboxlite.result({ requestId = "rq-1", bindingId = "b-1" },
     { appliedVersion = 1, actualRevision = 12 })
 ok(res:find('"status":"applied"', 1, true) ~= nil, "result status")
 ok(res:find('"actualRevision":12', 1, true) ~= nil, "result actualRevision")
 ok(res:find('"requestId":"rq-1"', 1, true) ~= nil, "result requestId")
 
-local env = vkbox.envelope("config.report",
+local env = vkboxlite.envelope("config.report",
     { bindingId = "b-1", credentialVersion = 3, now = 1793600000, reqId = "rq-x" },
-    vkbox.payload_config_report({ reportedRevision = 12, appliedVersion = 12 }))
+    vkboxlite.payload_config_report({ reportedRevision = 12, appliedVersion = 12 }))
 ok(env:find('"issuedAt":1793600000', 1, true) ~= nil, "envelope issuedAt")
 ok(env:find('"expiresAt":1793600300', 1, true) ~= nil, "envelope expiresAt(默认 300s)")
 ok(env:find('"credentialVersion":3', 1, true) ~= nil, "envelope credentialVersion")
 
-eq(vkbox.topic("b-1", 1, "telemetry", "nk-1"),
+eq(vkboxlite.topic("b-1", 1, "telemetry", "nk-1"),
     "$vkbox/v1/b/b-1/c/1/telemetry/nk-1", "telemetry topic")
-eq(vkbox.topic("b-1", 1, "result"), "$vkbox/v1/b/b-1/c/1/result", "result topic")
+eq(vkboxlite.topic("b-1", 1, "result"), "$vkbox/v1/b/b-1/c/1/result", "result topic")
 
 -- ---------- 网关级形状兼容 ----------
 local gw = '{"protocolVersion":1,"operation":"config.apply","payload":{"targetVersion":12,"baseRevision":0,' ..
@@ -128,7 +128,7 @@ local gw = '{"protocolVersion":1,"operation":"config.apply","payload":{"targetVe
     '"deviceTSL":[{"id":"T1","name":"温度","modbus":{"slave":3,"address":100,"quantity":1,' ..
     '"functionCode":3,"dataType":"short"}}],"reportServices":[]},"deleteResourceIds":[]}}'
 
-local g = vkbox.parse_config_apply(gw)
+local g = vkboxlite.parse_config_apply(gw)
 ok(g ~= nil, "网关级解析失败")
 if g then
     eq(g.props_n, 1, "网关级行数")
@@ -140,17 +140,17 @@ if g then
     eq(g.comm.parity, 0, "parity none -> 0")
     eq(g.comm.unitId, 3, "unitId")
     eq(g.poll and g.poll.period, 2, "pollPeriod")
-    local c = vkbox.to_poll(g, { baud = 4800, slave = 9, interval_ms = 5000 })
+    local c = vkboxlite.to_poll(g, { baud = 4800, slave = 9, interval_ms = 5000 })
     eq(c.interval_ms, 2000, "pollPeriod -> interval_ms")
     eq(c.parity, 0, "to_poll parity")
 end
 
 -- ---------- revision 稳定 ----------
-eq(vkbox.revision(p.props), vkbox.revision(p.props), "revision 同内容同值")
-ok(vkbox.revision(p.props) ~= "", "revision 非空")
+eq(vkboxlite.revision(p.props), vkboxlite.revision(p.props), "revision 同内容同值")
+ok(vkboxlite.revision(p.props) ~= "", "revision 非空")
 
 if fails > 0 then
     print(string.format("FAIL: 共 %d 项", fails))
     os.exit(1)
 end
-print("[PASS] test_vkbox")
+print("[PASS] test_vkboxlite")

@@ -22,12 +22,12 @@
 //   D4 pget        属性查询
 //
 // 用法:
-//   const t = window.VKBoxTopics;
+//   const t = window.VKBoxLiteTopics;
 //   const hello = t.format(t.PLATFORM_HELLO_TOPIC, sn);
 //   const lines = t.formatManualExtraTopics(sn);  // 手动档生效的额外 topic
 //=====================================================================
 
-const VKBoxTopics = (function () {
+const VKBoxLiteTopics = (function () {
   // 模板: 占位符用 {sn} (小写), 跟 lua 的 %s + format 一一对应
   const TOPICS = {
     // U1
@@ -132,5 +132,5 @@ const VKBoxTopics = (function () {
   });
 })();
 
-if (typeof window !== 'undefined') window.VKBoxTopics = VKBoxTopics;
-if (typeof module !== 'undefined') module.exports = VKBoxTopics;
+if (typeof window !== 'undefined') window.VKBoxLiteTopics = VKBoxLiteTopics;
+if (typeof module !== 'undefined') module.exports = VKBoxLiteTopics;
