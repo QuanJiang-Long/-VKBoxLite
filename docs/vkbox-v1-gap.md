@@ -422,34 +422,45 @@ prepare → status=applied code=OK，返回候选凭证：
 
 ---
 
-## 11. 瘦身账本（2026-12-03，按 LuaTools 口径）
+## 11. 体积账本（2026-12-03，真机校准）
 
-LuaTools 的计数口径 = **每个文件向上取整到 1KB + 1KB**（`tools/prep_burn.ps1` 已按此复算，
-与本机 11-12 的两次实测对得上）。调试档位已经是**无调试信息**（245K 就在基线上），
-这一档没有空间可挖；`仅行号` +65K、`仅变量名` +20.8K 都不用试。
+先说结论：**脚本区不是瓶颈，Lua 堆才是。**
 
-`prep_burn.ps1` 新增两个档：
+LuaTools 数的是【编译后的脚本数据】，不是源码字节。同一份 prod 快照实测：
 
-| 档 | 输出目录 | 排除 | 脚本区 | 余量 |
+| 烧录选项 | 工具报“已使用” | Lua 堆空闲（idle） | 结果 |
+|---|---|---|---|
+| 无调试信息 | **174KB / 256KB** | ~31.6K（GC 后 34K） | 正常，前端命令全部能读 |
+| 仅变量名 | 225KB（+51K） | ~12.1K | 分配失败（`alloc 80` 都失败），R:ID 超时 |
+| 仅行号 | 268KB | — | 合并失败（>256KB），烧不进 |
+
+结论：
+
+- **只能选「无调试信息」**。调试信息不只吃脚本区，还吃 Lua 堆：变量名让 idle
+  空闲从 31.6K 掉到 12.1K，60 点场景直接没有分配余量。
+- 源码 244K 的那份快照，工具只报 174K —— 源码口径是**保守上界**（系数 ~0.71）。
+  `prep_burn.ps1` 现在两个数都打，判超用 `上界 × 0.75`。
+- 所以之前“余量 11K、必须砍功能”的判断是错的。脚本区真实余量 ~80K，
+  `bus/mon.lua` 不需要从 prod 里排除（它本来就不进 manual 的堆）。
+
+`prep_burn.ps1` 的档位（只影响烧录快照，仓库文件不删）：
+
+| 档 | 输出目录 | 排除 | 源码上界 | 估算编译 |
 |---|---|---|---|---|
-| `-Profile dev`（默认） | `build/lua_burn` | 无 | 245K | 11K |
-| `-Profile prod` | `build/lua_burn_prod` | `bus/mon.lua`(24K)、`lbsLoc2.lua`(4K) | 217K | 39K |
-| prod + `iot/vkbox.lua` | 同上 | 同上 | 229K | 27K |
-| prod + `vkbox.lua` + `vkbox_link.lua` | 同上 | 同上 | **241K** | **15K** |
+| `-Profile dev`（默认） | `build/lua_burn` | 无 | 269K | ~202K |
+| `-Profile prod` | `build/lua_burn_prod` | `lbsLoc2.lua`(4K) | 266K | ~200K |
 
-排除只作用于**烧录快照**，仓库文件一个不删；要嗅探就烧 dev 快照。
-
-| 文件 | 工具口径 | 说明 |
+| 文件 | 源码口径 | 说明 |
 |---|---|---|
 | `iot/iot.lua` | 57K | 老协议全在里面（hello/pull/topo/U4），按"只做新协议"重写后可省 ~25K |
 | `svc/cmd.lua` | 43K | R: 命令层，前端在用，不动 |
-| `bus/mon.lua` | 24K | 嗅探，prod 档排除 |
+| `bus/mon.lua` | 24K | 嗅探，惰性加载，不进 manual/platform 的堆 |
 | `cfg.lua` | 23K | 配置/紧凑行/分片，核心 |
 | `iot/vkbox.lua` | 12K | **新增**：$vkbox/v1 编解码（纯函数） |
 
-堆那边（307192 池）真正的减法只有一条：**iot.lua 重写后少加载老协议代码**。
-LuatOS 在 require 时把字节码装进 Lua 堆，所以脚本区省 25K ≈ 堆也省 25K
-（`test_codesize.lua` 量过：谁先 require 谁付全款）。
+真正的减法只有堆（307192 池，idle 已用 ~273K）。LuatOS 在 require 时把字节码装进
+Lua 堆，所以**脚本省 1K ≈ 堆省 1K**（`test_codesize.lua` 量过：谁先 require 谁付全款）。
+砍脚本的唯一理由是为了省堆，不是为了 256K。
 
 ### 11.1 已完成：`firmware/iot/vkbox.lua`（编解码，纯函数）
 

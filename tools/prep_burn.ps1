@@ -26,11 +26,19 @@
 #   2) LuaTools 烧录时, 脚本目录选 build\lua_burn\ (不是 lua\)
 #
 # 两个档 (2026-12):
-#   -Profile dev  (默认) → build\lua_burn\       全量, 带嗅探(bus/mon, 24K)和 LBS(4K)
-#   -Profile prod        → build\lua_burn_prod\  生产档, 排除 bus\mon.lua + lbsLoc2.lua
-#   排除只作用于【烧录快照】, 仓库文件不删; 要嗅探就烧 dev 快照。
-#   追加排除用 -Exclude bus\mon.lua,lbsLoc2.lua (相对 firmware\ 的路径),
+#   -Profile dev  (默认) → build\lua_burn\       全量
+#   -Profile prod        → build\lua_burn_prod\  只排除 lbsLoc2.lua（省 ~4K 堆 + 4K 脚本）
+#   排除只作用于【烧录快照】, 仓库文件不删。
+#   追加排除用 -Exclude 'bus\mon.lua' (相对 firmware\ 的路径),
 #   这正是"删一个文件、读一次总数据量"的归因测量法。
+#
+# ⚠️ 2026-12-03 真机校准（重要，别再被"源码口径"吓住）:
+#   LuaTools 数的是【编译后的脚本数据】, 不是源码字节。同一份 prod 快照实测:
+#     无调试信息 → 已使用 174KB / 256KB（源码口径 244KB）
+#     仅变量名   → 已使用 225KB（+51K）  且 Lua 堆空闲从 31K 掉到 12K → 设备分配失败
+#     仅行号     → 268KB，合并直接失败
+#   所以: 脚本区还有 ~80KB 余量, 不是瓶颈; 真正的瓶颈是 Lua 堆(307192)。
+#   本脚本的"源码口径"是【保守上界】(实测系数约 0.71), 判超用下面的估算值。
 #
 # 安全性: 清"整行都是 -- 开头"的行(留成空行), `--[[ ... ]]` 块注释整块清空(保留
 #   块后同一行的代码), 行尾注释一律不动, 每行再剥掉行首空白。换行一个不删,
@@ -40,8 +48,8 @@
 param(
     [string]$Src = (Join-Path $PSScriptRoot '..\firmware'),
     [string]$Dst = '',
-    # dev = 全量(带嗅探/LBS, 调试用)；prod = 生产档, 默认排除 bus\mon.lua 和 lbsLoc2.lua
-    # 排除只影响【烧录快照】, 仓库文件一个不删 —— 要嗅探就烧 dev 快照。
+    # dev = 全量；prod = 只排除 lbsLoc2.lua（省 ~4K 堆）。嗅探两个档都保留。
+    # 排除只影响【烧录快照】, 仓库文件一个不删。
     [ValidateSet('dev', 'prod')]
     [string]$Profile = 'dev',
     # 追加排除(相对 firmware\ 的路径), 用来做"删一个文件量一次"的归因测量
@@ -62,12 +70,13 @@ if (Test-Path $Dst) { Remove-Item $Dst -Recurse -Force }
 New-Item -ItemType Directory -Path $Dst -Force | Out-Null
 
 # ---- 排除清单 ----
-# bus\mon.lua : 嗅探/推断, 24K。manual/platform 档全程走 pcall(require) 惰性加载,
-#               不在快照里只表现为"嗅探档不可用", 采集链路一行都不碰它。
-# lbsLoc2.lua : LBS 定位, 4K。iot 里所有用法都是 `if lbsLoc2 and ...`,
-#               缺文件时 sfa 打印 MISSING, locationWay 恒为 0。
+# lbsLoc2.lua : LBS 定位, 4K。iot 在模块加载时就会 util.try 拉进来, 常驻 4K 堆;
+#               采集/60 点用不到它(老协议的 locationWay 字段), prod 档省掉。
+# bus\mon.lua : 嗅探/推断, 24K。**不排除** —— 它全程惰性加载(sniff 才 require),
+#               不进 manual/platform 的堆。2026-12-03 实测脚本区还有 80K 余量,
+#               没有理由为了脚本区砍掉产品功能。
 $excludeList = @()
-if ($Profile -eq 'prod') { $excludeList += @('bus\mon.lua', 'lbsLoc2.lua') }
+if ($Profile -eq 'prod') { $excludeList += @('lbsLoc2.lua') }
 $excludeList += $Exclude
 $excludeList = @($excludeList | Select-Object -Unique)
 $excludedFiles = New-Object System.Collections.ArrayList
@@ -188,7 +197,11 @@ $toolTotal = $alignTotal + 1kb
 
 Write-Host ("source firmware/: {0,7} bytes ({1} KB)" -f $srcTotal, [math]::Round($srcTotal / 1kb, 1))
 Write-Host ("slim build    : {0,7} bytes ({1} KB)   {2} comment lines removed" -f $dstTotal, [math]::Round($dstTotal / 1kb, 1), $stripped)
-Write-Host ("LuaTools 口径 : {0,7} bytes ({1} KB) = 每文件取整到 1K + 1K" -f $toolTotal, [math]::Round($toolTotal / 1kb, 1))
+Write-Host ("源码口径(上界): {0,7} bytes ({1} KB) = 每文件取整到 1K + 1K" -f $toolTotal, [math]::Round($toolTotal / 1kb, 1))
+# 2026-12-03 真机校准: 源码 244KB 的 prod 快照, LuaTools「无调试信息」实测只占 174KB。
+# 系数 0.71; 这里取 0.75 作保守上界。判超只看估算值(见文件头)。
+$estCompiled = [math]::Ceiling($toolTotal * 0.75)
+Write-Host ("估算编译后   : {0,7} bytes ({1} KB) = 上界 x 0.75 (实测系数 0.71)" -f $estCompiled, [math]::Round($estCompiled / 1kb, 1))
 Write-Host ("profile       : {0}" -f $Profile)
 if ($excludedFiles.Count -gt 0) {
     Write-Host "excluded      :"
@@ -199,12 +212,13 @@ if ($stubFiles.Count -gt 0) {
     foreach ($x in $stubFiles) { Write-Host ("                + {0}" -f $x) }
 }
 Write-Host ("script area   :      262144 bytes (256 KB) max")
-if ($toolTotal -gt 262144) {
-    Write-Host "!! slim set is STILL over the limit - cut real code" -ForegroundColor Red
+Write-Host ("!! 调试信息必须选「无调试信息」: 仅变量名 +51K 脚本且吃掉 ~22K 堆; 仅行号 268K 合并失败")
+if ($estCompiled -gt 262144) {
+    Write-Host "!! 估算值仍超 256KB - 真的该删代码了" -ForegroundColor Red
     exit 1
 } else {
-    Write-Host ("FREE          : {0} bytes ({1} KB)  [按工具口径]" -f (262144 - $toolTotal),
-        [math]::Round((262144 - $toolTotal) / 1kb, 1)) -ForegroundColor Green
+    Write-Host ("FREE(估算)    : {0} bytes ({1} KB)  [按 上界x0.75]" -f (262144 - $estCompiled),
+        [math]::Round((262144 - $estCompiled) / 1kb, 1)) -ForegroundColor Green
 }
 Write-Host ""
 Write-Host ("Burn from: {0}" -f (Resolve-Path $Dst).Path) -ForegroundColor Cyan
@@ -223,9 +237,11 @@ $srcBytes = (Get-ChildItem $Src -Recurse -Filter *.lua | Measure-Object -Propert
   "占位     : " + $(if ($stubFiles.Count -gt 0) { $stubFiles -join '; ' } else { '(无)' })
   "git HEAD : $head"
   "源码大小 : $srcBytes 字节"
-  "瘦身版   : $dstTotal 字节 (raw 相加, 【不是】工具的计数)"
-  "工具口径 : $toolTotal 字节 / 上限 262144 —— 余量 " + (262144 - $toolTotal) +
-      " 字节 (每文件取整到 1K + 1K, 判超只看这一行)"
+  "瘦身版   : $dstTotal 字节 (raw 相加)"
+  "源码口径 : $toolTotal 字节 (上界, 每文件取整到 1K + 1K)"
+  "估算编译 : $estCompiled 字节 / 上限 262144 —— 余量 " + (262144 - $estCompiled) +
+      " 字节 (上界x0.75; 2026-12-03 真机: 源码244K -> 无调试信息 174K)"
+  "调试信息 : 必须选「无调试信息」(仅变量名 +51K 脚本 & -22K 堆; 仅行号 268K 合并失败)"
   "烧之前请确认这行 HEAD 与你期望的一致 —— 快照不重跑就是旧版!"
 ) | Set-Content -Path $stamp -Encoding UTF8
 Write-Host ("stamp    : {0}" -f $stamp) -ForegroundColor Cyan
