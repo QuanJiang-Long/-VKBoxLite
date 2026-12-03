@@ -19,9 +19,10 @@ PROJECT = "portprobe"
 VERSION = "1.0.0"
 
 local sys = require "sys"
-pcall(require, "sysplus")
+-- sysplus 也不用 require：本固件的 mqtt 直接可用（应用里同样没有 require sysplus）
 
-local MQTT = _G.mqtt or require "mqtt"
+-- mqtt 是核心库，不能 require（LuaTools 合并会报「多余的 require "mqtt"」）
+local MQTT = mqtt
 
 -- 下面 4 个值由 gen_port_probe.ps1 注入
 local HOST = "__HOST__"
@@ -100,6 +101,10 @@ end
 sys.taskInit(function()
     sys.wait(3000)
     plog("boot", "host=" .. HOST, "user=" .. USER)
+    if not MQTT then
+        plog("FATAL", "mqtt 核心库不可用")
+        return
+    end
     local netok = wait_net()
     plog("net ready=" .. tostring(netok))
 
