@@ -1,0 +1,518 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+local util = require "util"
+local vkboxlite = require "iot/vkboxlite"
+
+local log = util.log()
+local M = {}
+
+
+local D = {}
+function M._set_deps(t)
+for k, v in pairs(t or {}) do D[k] = v end
+end
+local function dep(k, name)
+local v = D[k]
+if v ~= nil then return v end
+return util.try(name)
+end
+local function now()
+local f = D.now
+if f then return f() end
+return os.time()
+end
+
+local S = {
+want = false, task = nil, cli = nil,
+connected = false, subscribed = false,
+backoff = 1, tries = 0,
+bind = nil,
+last_err = nil,
+rx = 0, tx = 0, applied = 0, failed = 0,
+last_apply_id = nil, last_apply_res = nil,
+pending_result = nil,   -- {topic, payload} 回连后补发
+frame = nil,            -- {topic, payload} 下行暂存
+need_report = false,
+}
+M.S = S
+
+
+
+
+
+local K_BIND = "vb_bind"
+local ORDER = {
+"host", "port", "ssl", "clientId", "username", "password",
+"bindingId", "nodeKey", "credVer", "nodeSn", "slave", "revision", "appliedVersion",
+}
+local NUMK = { port = true, credVer = true, appliedVersion = true, slave = true }
+local BOOLK = { ssl = true }
+
+local function kv()
+local f = D.fskv
+if f ~= nil then return f end
+return util.try("fskv")
+end
+
+function M.save_binding(t)
+if type(t) ~= "table" then return false, "not table" end
+local out = {}
+for _, k in ipairs(ORDER) do
+local v = t[k]
+if v ~= nil and v ~= "" then
+if BOOLK[k] then v = (v == true or v == "1" or v == "true") and "1" or "0" end
+out[#out + 1] = k .. "=" .. tostring(v)
+end
+end
+local s = table.concat(out, "\n")
+if #s > 1800 then return false, "binding too large" end
+local f = kv()
+if not f then return false, "no fskv" end
+local ok, ret = pcall(f.set, K_BIND, s)
+if not ok or ret == false then
+log.warn("vkboxlite", "fskv.set binding failed:", tostring(ret))
+return false, "fskv.set failed"
+end
+if f.save then pcall(f.save) end
+S.bind = t
+return true
+end
+
+function M.load_binding(force)
+if S.bind and not force then return S.bind end
+local f = kv()
+if not f then return nil end
+local ok, s = pcall(f.get, K_BIND)
+if not ok or type(s) ~= "string" or s == "" then return nil end
+local t = {}
+for k, v in s:gmatch("([%w_]+)=([^\r\n]*)") do
+if BOOLK[k] then
+t[k] = (v == "1" or v == "true")
+elseif NUMK[k] then
+t[k] = tonumber(v)
+else
+t[k] = v
+end
+end
+if not t.bindingId or t.bindingId == "" then return nil end
+S.bind = t
+return t
+end
+
+function M.clear_binding()
+local f = kv()
+if f then
+pcall(f.set, K_BIND, "")
+if f.save then pcall(f.save) end
+end
+S.bind = nil
+return true
+end
+
+
+function M.set_binding(t)
+if type(t) ~= "table" then return false, "not table" end
+
+if (not t.password or t.password == "") and t.secret then t.password = t.secret end
+if (not t.username or t.username == "") and t.user then t.username = t.user end
+if not t.credVer and t.credentialVersion then t.credVer = t.credentialVersion end
+if (not t.clientId or t.clientId == "") and t.client_id then t.clientId = t.client_id end
+
+if (not t.host or t.host == "") and t.url then
+local h, p = tostring(t.url):match("^%a+://([^/:]+):?(%d*)")
+if h and h ~= "" then t.host = h end
+if p and p ~= "" then t.port = tonumber(p) end
+end
+if not t.port or t.port == "" then t.port = 1883 end
+for _, k in ipairs({ "host", "port", "clientId", "bindingId", "nodeKey" }) do
+if t[k] == nil or t[k] == "" then return false, "missing " .. k end
+end
+t.port = tonumber(t.port)
+if not t.port or t.port < 1 or t.port > 65535 then return false, "bad port" end
+t.credVer = tonumber(t.credVer) or 1
+t.ssl = (t.ssl == true or t.ssl == 1 or t.ssl == "1" or t.ssl == "true")
+local ok, err = M.save_binding(t)
+if not ok then return false, err end
+M.kick()   -- 换绑必须重建连接
+return true
+end
+
+function M.status()
+local b = M.load_binding() or {}
+return {
+paired = (b.bindingId ~= nil),
+bindingId = b.bindingId, clientId = b.clientId,
+nodeKey = b.nodeKey, nodeSn = b.nodeSn,
+host = b.host, port = b.port, ssl = b.ssl,
+credVer = tonumber(b.credVer) or 1,
+revision = tonumber(b.revision) or 0,
+appliedVersion = tonumber(b.appliedVersion) or 0,
+connected = S.connected, subscribed = S.subscribed,
+tries = S.tries, last_err = S.last_err,
+rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
+}
+end
+
+
+
+
+
+local function topics(b)
+local ver = b.credVer or 1
+return {
+cmd = vkboxlite.topic(b.bindingId, ver, "command"),
+result = vkboxlite.topic(b.bindingId, ver, "result"),
+tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
+request = vkboxlite.topic(b.bindingId, ver, "request"),
+}
+end
+M.topics = topics
+
+
+function M.apply(b, parsed, reqId)
+local ok, err, rev
+local h = S.on_apply
+if h then
+local pok, a1, a2, a3 = pcall(h, parsed)
+if pok then
+ok, err, rev = a1, a2, a3
+else
+ok, err = false, tostring(a1)
+end
+else
+ok, err = false, "no apply handler"
+end
+
+local ctx = {
+requestId = reqId or "",
+bindingId = b.bindingId,
+credentialVersion = b.credVer or 1,
+}
+local res
+if ok then
+S.applied = S.applied + 1
+rev = tonumber(rev) or 0
+res = vkboxlite.result(ctx, {
+status = "applied", code = "OK",
+appliedVersion = parsed.targetVersion,
+actualRevision = rev,
+})
+b.appliedVersion = parsed.targetVersion
+b.revision = rev
+pcall(M.save_binding, b)
+else
+S.failed = S.failed + 1
+res = vkboxlite.result(ctx, {
+status = "failed", code = "APPLY_FAILED",
+appliedVersion = tonumber(b.appliedVersion) or 0,
+actualRevision = tonumber(b.revision) or 0,
+detail = tostring(err),
+})
+log.warn("vkboxlite", "config.apply failed:", tostring(err))
+end
+S.last_apply_id = reqId
+S.last_apply_res = res
+return res
+end
+
+
+function M.on_frame(topic, payload)
+if type(topic) ~= "string" or type(payload) ~= "string" or payload == "" then
+return nil, nil, "bad"
+end
+local b = M.load_binding()
+if not b or not b.bindingId then return nil, nil, "unbound" end
+local t = topics(b)
+
+
+if topic ~= t.cmd and topic:sub(1, #t.cmd + 1) ~= t.cmd .. "/" then
+return nil, nil, "topic"
+end
+S.rx = S.rx + 1
+
+local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
+local reqId = payload:match('"requestId"%s*:%s*"([^"]*)"')
+
+if op == "config.apply" then
+
+if reqId and reqId == S.last_apply_id and S.last_apply_res then
+return t.result, S.last_apply_res, "dup"
+end
+local parsed, perr = vkboxlite.parse_config_apply(payload)
+if not parsed then
+S.failed = S.failed + 1
+return t.result, vkboxlite.result({
+requestId = reqId or "", bindingId = b.bindingId,
+credentialVersion = b.credVer or 1,
+}, {
+status = "failed", code = "INVALID_CONFIG",
+appliedVersion = tonumber(b.appliedVersion) or 0,
+actualRevision = tonumber(b.revision) or 0,
+detail = tostring(perr),
+}), "invalid"
+end
+return t.result, M.apply(b, parsed, reqId), "apply"
+end
+
+if op == "config.get" then
+S.need_report = true
+return t.request, M.report_frame(b), "report"
+end
+
+return nil, nil, "ignore"
+end
+
+function M.report_frame(b)
+return vkboxlite.envelope("config.report", {
+bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+}, vkboxlite.payload_config_report({
+reportedRevision = tonumber(b.revision) or 0,
+appliedVersion = tonumber(b.appliedVersion) or 0,
+}))
+end
+
+
+
+
+
+local function destroy()
+if S.cli then
+pcall(function() S.cli:autoreconn(false) end)
+pcall(function() S.cli:disconnect() end)
+pcall(function() S.cli:close() end)
+S.cli = nil
+end
+S.connected, S.subscribed = false, false
+collectgarbage("collect")
+end
+M._destroy = destroy
+
+local function on_event(cli, event, data, payload)
+if event == "conack" then
+S.connected = true
+S.tries = 0
+S.backoff = 1
+S.last_err = nil
+local b = M.load_binding()
+if b then
+local t = topics(b)
+local ok, err = pcall(function() cli:subscribe(t.cmd, 1) end)
+S.subscribed = ok and true or false
+if not ok then log.warn("vkboxlite", "subscribe fail:", tostring(err)) end
+end
+local sys = dep("sys", "sys")
+if sys and sys.publish then pcall(sys.publish, "vkboxlite_up") end
+elseif event == "recv" then
+S.frame = { topic = data, payload = payload }
+local sys = dep("sys", "sys")
+if sys and sys.publish then pcall(sys.publish, "vkboxlite_rx") end
+elseif event == "disconnect" or event == "error" then
+S.connected, S.subscribed = false, false
+S.last_err = tostring(data)
+
+
+end
+end
+
+local function open_session(b)
+local mqtt = dep("mqtt", "mqtt")
+if not mqtt or type(mqtt.create) ~= "function" then
+return false, "mqtt 库不可用"
+end
+collectgarbage("collect")
+local ok, cli = pcall(mqtt.create, nil, b.host, b.port, b.ssl and true or false)
+if not ok or not cli then return false, "mqtt.create 失败: " .. tostring(cli) end
+S.cli = cli
+S.connected, S.subscribed = false, false
+
+pcall(function() cli:auth(b.clientId, b.username, b.password, false) end)
+pcall(function() cli:keepalive(60) end)
+pcall(function() cli:autoreconn(false) end)
+if not pcall(cli.on, cli, on_event) then
+destroy()
+return false, "cli.on 失败"
+end
+if not pcall(cli.connect, cli) then
+destroy()
+return false, "connect 失败"
+end
+return true
+end
+
+local function publish(cli, topic, payload)
+if not cli or not topic or not payload then return false end
+local ok = pcall(function() cli:publish(topic, payload, 1) end)
+if ok then S.tx = S.tx + 1 end
+return ok
+end
+
+local function run_once(b)
+local sys = dep("sys", "sys")
+local t = topics(b)
+if not open_session(b) then return false end
+
+local waited = 0
+while waited < 20000 do
+if S.connected then break end
+if not S.cli then return false end
+if sys then sys.wait(100) end
+waited = waited + 100
+end
+if not S.connected then
+S.last_err = S.last_err or "conack timeout"
+return false
+end
+
+
+if S.pending_result then
+publish(S.cli, S.pending_result[1], S.pending_result[2])
+S.pending_result = nil
+end
+publish(S.cli, t.request, M.report_frame(b))
+S.need_report = false
+
+while S.want and S.connected do
+local f = S.frame
+if f then
+S.frame = nil
+local is_apply = f.payload:find('"config.apply"', 1, true) ~= nil
+if is_apply then
+
+destroy()
+collectgarbage("collect")
+end
+local ot, op = M.on_frame(f.topic, f.payload)
+if ot and op then
+if is_apply then
+S.pending_result = { ot, op }   -- 回连后补发
+return true
+end
+publish(S.cli, ot, op)
+elseif is_apply then
+
+return true
+end
+elseif S.need_report and S.cli then
+publish(S.cli, t.request, M.report_frame(b))
+S.need_report = false
+end
+if sys then sys.wait(100) end
+end
+return true
+end
+
+function M._run()
+local sys = dep("sys", "sys")
+while S.want do
+local b = M.load_binding()
+if not b or not b.bindingId then
+if sys then sys.wait(5000) end
+else
+local ok = run_once(b)
+destroy()
+if not S.want then break end
+if ok then
+S.backoff = 1
+if sys then sys.wait(1000) end
+else
+S.tries = S.tries + 1
+local w = S.backoff
+S.backoff = math.min(S.backoff * 2, 300)
+log.warn("vkboxlite", "reconnect in", w, "s:", tostring(S.last_err))
+if sys then sys.wait(w * 1000) end
+end
+end
+end
+S.task = nil
+end
+
+function M.start()
+if S.want then return true end
+local sys = dep("sys", "sys")
+if not sys or type(sys.taskInit) ~= "function" then
+return false, "sys 库不可用"
+end
+S.want = true
+S.backoff = 1
+S.task = sys.taskInit(M._run)
+return true
+end
+
+function M.stop()
+S.want = false
+destroy()
+end
+
+function M.is_running() return S.want end
+function M.is_connected() return S.connected == true end
+
+
+function M.request_report() S.need_report = true end
+
+function M.kick()
+S.backoff = 1
+destroy()
+local sys = dep("sys", "sys")
+if sys and sys.publish then pcall(sys.publish, "vkboxlite_rx") end
+end
+
+
+
+
+
+function M.publish_raw(topic, payload)
+if not S.cli or not S.connected then return false, "not connected" end
+return publish(S.cli, topic, payload)
+end
+
+function M.publish_telemetry(items, nodeKey)
+local b = M.load_binding()
+if not b or not b.bindingId then return false, "unbound" end
+local t = topics(b)
+local json = vkboxlite.telemetry({
+bindingId = b.bindingId, now = now(),
+}, nodeKey or b.nodeKey, items)
+return M.publish_raw(t.tele, json)
+end
+
+function M.publish_node_register(rows, revision)
+local b = M.load_binding()
+if not b or not b.bindingId then return false, "unbound" end
+local t = topics(b)
+local payload = vkboxlite.payload_node_register({
+nodeKey = b.nodeKey,
+deviceName = b.nodeSn or b.nodeKey,
+commName = "rtu1",
+slaveAddr = tonumber(b.slave) or 1,
+rows = rows,
+revision = revision or b.revision or "",
+})
+local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
+return M.publish_raw(topic, vkboxlite.envelope("node.register", {
+bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+}, payload))
+end
+
+return M
