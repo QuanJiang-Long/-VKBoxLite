@@ -684,3 +684,76 @@ prod 快照的脚本区（`prep_burn.ps1` 口径）：
    dz.voltkun.com，会被新 ACL 断连（1005）—— 这种配置要跟用户说清楚。
 
 
+
+---
+
+## 14. 真机跑通记录 + 内存真相（2026-12-04）
+
+### 14.1 设备身份：SN 换了，配对要重做
+
+新盒子的 SN 是 **`VL20261012001`**（旧盒是 `VL20061117001`），IMEI
+`869080075432437`。平台签发的凭据**按 SN 绑定**（`username=gwc_<SN>_v3`），
+所以旧的那份凭证在新盒上不能用 —— 重新配对：
+
+```
+node tools\pair_probe.js --sn VL20261012001 --pair-only
+```
+
+产出 `.local/pair_VL20261012001.json`：
+
+| 字段 | 值 |
+|---|---|
+| bindingId | `84a53bf4-727d-4561-a305-2cf3ee792da7` |
+| credentialVersion | 3 |
+| clientId | `vkbox-84a53bf4-727d-4561-a305-2cf3ee792da7-c3` |
+| username | `gwc_VL20261012001_v3` |
+| secret | 32 位 |
+| gatewayAssetId | 5 |
+
+写进设备：`node tools\bind_probe.js --port COM4 --sn VL20261012001`
+（绑定存在 fskv 的 `vb_bind`，**重烧固件不会丢**）。
+
+### 14.2 结论先行：瓶颈不是"总量"，是**最大连续块**
+
+真机 `R:MEM` 的读数（`lua:used/total` + `max:`）：
+
+| 状态 | 池用量 | 空闲 | 最大连续块 |
+|---|---|---|---|
+| idle（无 SN 未起） | 260920/307192 | 46K | **6~12K** |
+| manual 档（60 点已配） | 284416/307192 | 22K | 6K |
+| platform 档（连上平台后） | 296280/307192 | **11K** | **3K** |
+
+**LuatOS 的分配器不合并相邻空闲块**（老注释里早就写过，这次又验证了一遍），
+所以"还有 46K 空闲"不代表"能申请到 46K"。真正决定生死的是**最大连续块**：
+
+- `mqtt.create` 要一次拿到 ~15KB 连续 → platform 档只剩 3K 时**申请失败**
+  → `E/mem memory allocation failed` → **Lua VM 退出 → 设备重启**。
+  现场症状：切 platform 档回 `RET:MODE=OK`，然后控制台彻底没应答，
+  几十秒后设备重启回 idle。
+- 同样内存下切 manual 档没事（max 6K 时 client 能建起来）。
+
+### 14.3 三处改动（都是为了把"尾巴"腾出来）
+
+| 改动 | 效果 |
+|---|---|
+| **手动档拆到 `iot/manual.lua`（惰性加载）** | `iot/iot` 74.0 → **34.4 KB**（仿真器字节码）。platform 档不再背手动档那 ~25KB |
+| **platform 档空槽时不提前加载 `bus/poll`** | 少 17KB 常驻；以前提前背它，最大连续块从 6K 压到 3K，正好是 mqtt.create 失败的那一刀 |
+| **`R:MEM` 的最大块探测每档探完立刻回收** | 以前那串 1K~16K 一直活着，量的是"我自己占着"的假数字，函数返回后还留一堆空洞 —— 现场表现是"查一次内存，设备反而更容易崩" |
+
+### 14.4 验收工具（都能自动化）
+
+| 工具 | 干什么 |
+|---|---|
+| `tools/port_probe.js` | 扫串口 + 发一条指令看回包（控制台是 **COM4**） |
+| `tools/watch_mode.js` | 切档并盯 `R:STAT`（看 uptime/lua_kb/connected） |
+| `tools/mem_timeline.js` | 触发一次重启，高频盯 `R:MEM`（看堆怎么从开机到碎掉） |
+| `tools/try_platform_fresh.js` | 反复发 `W:MODE=platform`（盯"刚重启完、池子还干净"时能不能进档） |
+| `tools/inject_apply.js` | PC 当假平台下发 60 点（见下） |
+| `tools/sim_platform.ps1` | 在 LuatOS 仿真器里跑固件的 platform 档（log 打到 stdout；真机 log 走 UART0 物理引脚，USB 看不到） |
+
+**`inject_apply.js` 的坑**：新凭证的 ACL **认死 clientId** —— 用
+`vkbox-<bindingId>-c3-pc` 连过去直接 `CONNACK rc=5`（未授权）。所以改成
+「用设备的 clientId + 持久会话」：PC 顶掉设备那条连接 → **不订阅**
+`.../command` 直接发 → 消息排队在这个持久会话里 → PC 断开 → 设备重连
+（同 clientId, cleanSession=false）→ 取走那帧 → 落盘 → 回 result。
+设备侧结果看 `R:STAT` 的 `platform_rev` / `platform_applied`。
