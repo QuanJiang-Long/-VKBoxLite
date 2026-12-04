@@ -43,8 +43,15 @@ local M = {}
 --   为什么不能"收到之前才放": 下行是平台随时推的(用户在网页上点"下发配置"),
 --   没有"之前"可言 —— 所以连上之后就该把空间备好。
 -- 放掉之后不再占回来: 占了它就又没了, 而下行随时会来。
-local RESERVE_N = 20480
+-- ⚠️ 2026-12-04: 20480 -> 32768。真机实测: 放掉之后那一次连续块只剩
+--   16~20KB(被别的分配吃掉了 4KB), 而自检一次拼包也要 10.4KB 连续 +
+--   60 段 property(约 10KB, 从池子里的碎洞取) —— 16KB 太紧, 32KB 留够余量。
+local RESERVE_N = 32768
+-- 刷新用的候选尺寸(从大到小): 池子被运行时慢慢吃掉时, 换一块【干净的】
+--   大空间出来(见 reserve_refresh)
+local RESERVE_SIZES = { 32768, 24576, 16384, 12288, 8192 }
 local reserve, reserve_n = nil, 0
+local last_refresh = 0
 
 local function reserve_take(n)
     if reserve then return true, reserve_n end
@@ -62,6 +69,30 @@ local function reserve_release()
     reserve, reserve_n = nil, 0
     collectgarbage("collect")
     return true
+end
+
+-- 空洞自愈: 池子里那块"干净的大空间"会被运行时慢慢吃掉(遥测/状态/回执
+--   的字符串, 一次几 KB)。每分钟重新【占一块再放掉】一次 —— 换一块干净的
+--   大空间出来, 下行报文随时进得来。
+--   为什么是"占一块再放掉"而不是"一直占着": 一直占着的话平台推下来的
+--   11KB 报文就挤不进去(那块空间被占着呢)。
+--   为什么不在放掉的同时占回来: 占了它就等于没有留出落点。
+local function reserve_refresh()
+    local t = os.time()
+    if last_refresh and t - last_refresh < 60 then return end
+    last_refresh = t
+    if reserve then
+        -- 第一步: 放掉(开机占的那块)—— 平台随时可能推下来
+        reserve_release()
+        return
+    end
+    -- 已经被吃掉了? 重新占一块能占到的最大空间, 再放掉 → 一块干净的落点
+    for _, n in ipairs(RESERVE_SIZES) do
+        if reserve_take(n) then
+            reserve_release()
+            return
+        end
+    end
 end
 
 -- 开机就占: platform 档启动时池子最干净(126K 已用), 这时候最容易拿到
@@ -489,10 +520,10 @@ local function run_once(b)
             publish(S.cli, t.request, M.report_frame(b))
             S.need_report = false
         else
-            -- 空闲: 把预留块放掉 —— 平台随时可能推 config.apply, 那 11KB
-            --   报文要有一块确定的大空间进得来(见上面"预留块"那段)。
-            --   放掉之后不占回来: 下行随时会来, 占了它就又没了。
-            reserve_release()
+            -- 空闲: 池子里要有一块【干净的】大空间给平台随时推来的 config.apply
+            --   (见上面"预留块"那段)。第一轮放掉开机占的那块, 之后每分钟
+            --   刷新一次(池子被运行时吃掉的话换一块干净的出来)。
+            reserve_refresh()
         end
         if sys then sys.wait(100) end
     end
@@ -582,28 +613,41 @@ function M.build_self_test(b, n)
     if n < 1 or n > 128 then return nil, "bad count" end
     local slave = tonumber(b.slave) or 1
     local nodeSn = tostring(b.nodeSn or (b.nodeKey or "node"))
-    -- n 条 property: A1..A60, 地址 0..59, uint16(跟平台下发那份真报文同形)
-    local props = {}
-    for i = 1, n do
-        props[#props + 1] = string.format(
-            '{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
-            .. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
-            i, i, slave, i - 1)
-    end
+    -- ⚠️ 2026-12-04: 整包【一次】拼出来(parts 表 + 一次 table.concat)。
+    --   原来是这样: 先拼 60 个 property → table.concat 成 10.3KB → 再套信封
+    --   format 成整包 —— 两次大分配, 而且两份同时在堆上, 峰值要 ~32KB 连续。
+    --   真机实测(2026-12-04): 池里最大连续块只有 16~20KB, 于是
+    --   "alloc 10308" 失败 —— 而且这个失败是【自检特有的】: 平台下发的报文
+    --   是一次到位的(11KB 一块), 不需要 32KB 连续。自检比真实链路苛刻,
+    --   测出来的失败会误导人。改成一次拼包后峰值只要 ~10.4KB 连续,
+    --   和真实链路同量级 ✔
     local ts = now()
-    return string.format(
+    local parts = {}
+    local function put(s) parts[#parts + 1] = s end
+    put(string.format(
         '{"protocolVersion":1,"requestId":"rq-selftest-%d","bindingId":"%s","credentialVersion":%d,'
         .. '"operation":"config.apply","issuedAt":%d,"expiresAt":%d,"payload":{'
         .. '"targetVersion":1,"baseRevision":0,"scope":["node:%s"],"takeover":true,'
         .. '"configSnapshot":{"targeted":true,'
-        .. '"tsl":{"name":"ts_point","properties":[%s]},'
+        .. '"tsl":{"name":"ts_point","properties":[',
+        ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn))
+    -- n 条 property: A1..A60, 地址 0..59, uint16(跟平台下发那份真报文同形)
+    for i = 1, n do
+        if i > 1 then put(",") end
+        put(string.format(
+            '{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
+            .. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
+            i, i, slave, i - 1))
+    end
+    put(string.format(
+        ']},'
         .. '"commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,'
         .. '"param":{"name":"/dev/ttyS1","portName":"/dev/ttyS1","baudRate":9600,"dataBits":8,'
         .. '"stopBits":1,"parity":"N"}}],'
         .. '"devices":[{"name":"%s","protocol":"modbus","comm":"rtu__dev_ttyS1","addr":"%d",'
         .. '"tslName":"ts_point_%s"}]}}}',
-        ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn,
-        table.concat(props, ","), nodeSn, slave, nodeSn)
+        nodeSn, slave, nodeSn))
+    return table.concat(parts)
 end
 
 -- 自检: 造一份 config.apply, 走【本机解析 + 落盘 + 回执】那条路

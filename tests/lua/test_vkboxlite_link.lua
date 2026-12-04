@@ -67,9 +67,16 @@ ok(not link.set_binding(bad), "缺 bindingId/nodeKey 应拒")
 
 -- 自检用的 config.apply: 造出来必须能被自己的解析器吃下去
 -- (形状跟平台下发的真报文一致, 不一致的话自检就是自说自话)
+-- ⚠️ 2026-12-04: build_self_test 必须【一次拼包】(parts 表 + 一次 table.concat)。
+--   两段拼(先拼 property 再 table.concat 再套信封)会让峰值要 ~32KB 连续空间,
+--   而平台下发的真报文是一次到位的 11KB —— 自检比真实链路苛刻, 测出来的
+--   失败会误导人(真机 2026-12-04: "alloc 10308" 就是这么来的)。
 local selBody = link.build_self_test({ bindingId = "b-sel", credVer = 3, nodeSn = "VL20261012001-1", slave = 1 }, 60)
 ok(selBody ~= nil, "build_self_test 造出报文")
 if selBody then
+  -- 报文长度就是"平台那一份"的量级(60 点 ≈ 10KB); 要是哪天变成两倍, 说明
+  --   又有人把 property 拼了两遍
+  ok(#selBody > 9000 and #selBody < 13000, "自检报文长度在 9KB~13KB(一次拼包, 没重复)")
   local vkboxlite = require "iot/vkboxlite"
   local sp = vkboxlite.parse_config_apply(selBody)
   ok(sp ~= nil, "自检报文能被 parse_config_apply 解析")

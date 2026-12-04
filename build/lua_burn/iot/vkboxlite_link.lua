@@ -43,8 +43,15 @@ local M = {}
 
 
 
-local RESERVE_N = 20480
+
+
+
+local RESERVE_N = 32768
+
+
+local RESERVE_SIZES = { 32768, 24576, 16384, 12288, 8192 }
 local reserve, reserve_n = nil, 0
+local last_refresh = 0
 
 local function reserve_take(n)
 if reserve then return true, reserve_n end
@@ -62,6 +69,30 @@ if not reserve then return false end
 reserve, reserve_n = nil, 0
 collectgarbage("collect")
 return true
+end
+
+
+
+
+
+
+
+local function reserve_refresh()
+local t = os.time()
+if last_refresh and t - last_refresh < 60 then return end
+last_refresh = t
+if reserve then
+
+reserve_release()
+return
+end
+
+for _, n in ipairs(RESERVE_SIZES) do
+if reserve_take(n) then
+reserve_release()
+return
+end
+end
 end
 
 
@@ -492,7 +523,7 @@ else
 
 
 
-reserve_release()
+reserve_refresh()
 end
 if sys then sys.wait(100) end
 end
@@ -583,27 +614,40 @@ if n < 1 or n > 128 then return nil, "bad count" end
 local slave = tonumber(b.slave) or 1
 local nodeSn = tostring(b.nodeSn or (b.nodeKey or "node"))
 
-local props = {}
-for i = 1, n do
-props[#props + 1] = string.format(
-'{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
-.. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
-i, i, slave, i - 1)
-end
+
+
+
+
+
+
+
 local ts = now()
-return string.format(
+local parts = {}
+local function put(s) parts[#parts + 1] = s end
+put(string.format(
 '{"protocolVersion":1,"requestId":"rq-selftest-%d","bindingId":"%s","credentialVersion":%d,'
 .. '"operation":"config.apply","issuedAt":%d,"expiresAt":%d,"payload":{'
 .. '"targetVersion":1,"baseRevision":0,"scope":["node:%s"],"takeover":true,'
 .. '"configSnapshot":{"targeted":true,'
-.. '"tsl":{"name":"ts_point","properties":[%s]},'
+.. '"tsl":{"name":"ts_point","properties":[',
+ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn))
+
+for i = 1, n do
+if i > 1 then put(",") end
+put(string.format(
+'{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
+.. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
+i, i, slave, i - 1))
+end
+put(string.format(
+']},'
 .. '"commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,'
 .. '"param":{"name":"/dev/ttyS1","portName":"/dev/ttyS1","baudRate":9600,"dataBits":8,'
 .. '"stopBits":1,"parity":"N"}}],'
 .. '"devices":[{"name":"%s","protocol":"modbus","comm":"rtu__dev_ttyS1","addr":"%d",'
 .. '"tslName":"ts_point_%s"}]}}}',
-ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn,
-table.concat(props, ","), nodeSn, slave, nodeSn)
+nodeSn, slave, nodeSn))
+return table.concat(parts)
 end
 
 
