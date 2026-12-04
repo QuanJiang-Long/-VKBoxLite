@@ -22,40 +22,23 @@ local guard = util.try("svc/guard")
 
 local M = {}
 
--- Lua 池剩余字节(拿不到回 nil —— 单测/纯 5.1 里没有 rtos)。
---   提交收尾要不要补一轮全量 GC 就看这个(见 commit_config 末尾)。
-local function lua_free()
-    if not rtos then return nil end
-    local ok, total, used = pcall(rtos.meminfo, "lua")
-    if ok and type(total) == "number" and type(used) == "number" then
-        return total - used
-    end
-    return nil
-end
+-- 配置提交(归一化 -> 落盘 -> 重启轮询)整条搬到 svc/apply.lua (2026-12-04):
+--   平台下发 60 点那一刻内存最紧, iot 的 on_apply 原本要 require 整个
+--   svc/cmd(69KB) 只为拿 commit_config —— 见 svc/apply.lua 文件头。
+--   这里全部原样引用, W:CFG / W:CFINISH 的行为一个字节没变。
+local apply = require "svc/apply"
+local lua_free = apply.lua_free
 
 -- ⚠️ 12-fix-8 (2026-10-28): bus/poll 改成【惰性 require】(见 bus/ctrl.lua 的说明)。
 --   sniff 档不跑轮询, 这 14KB 常驻堆纯属白占; 而 sniff 档恰恰是现场崩的档位
 --   (Lua 堆 307192 字节, 池用满 98.6% -> VM exit 重启)。
 --   只有真的要碰轮询的命令(W:CFG / W:RAWTEST / R:REG)才会把它拉进来。
-local poll_mod
-local poll_tried = false
-local function pollmod(load)
-    if load then
-        if not poll_tried then
-            poll_tried = true
-            local ok, p = pcall(require, "bus/poll")
-            poll_mod = ok and p or nil
-            if not poll_mod then log.warn("cmd", "bus/poll 加载失败") end
-        end
-        return poll_mod
-    end
-    if not poll_tried then return nil end
-    return poll_mod
-end
+--   2026-12-04: 实现搬到 svc/apply.lua(同一条提交路径共用), 这里只引用。
+local pollmod = apply.pollmod
 
 -- 单元测试用: bus/poll 到底有没有被拉进来 (12-fix-8)
 function M.poll_loaded()
-    return poll_mod ~= nil
+    return apply.poll_loaded()
 end
 
 -- ⚠️ 2026-11-19: bus/mon 同样改成惰性 require。
@@ -450,61 +433,14 @@ end
 --   高多少"这个读法只在【开机后第一次大配置保存】上成立: 那一次之后高水位已经
 --   被顶上去了, 再存第二次各段的 max 全等于同一个数, 看着像"没有瞬时峰"。
 --   现场读法因此是: 重启 → 存一次 96/128 点 → 立刻 R:CTRACE, 中间别插别的保存。
-local TR_ON, TR, TR_LAST = false, nil, nil
-
-local function trc_sample(stage)
-    if not TR then return end
-    local used, mx = -1, -1
-    if rtos then
-        local ok, _, u, m = pcall(rtos.meminfo, "lua")
-        if ok then
-            if type(u) == "number" then used = u end
-            if type(m) == "number" then mx = m end
-        end
-    end
-    local s = TR.s
-    s[#s + 1] = string.format("%s %d/%d", stage, used, mx)
-end
-
-local function trc_begin(nbytes)
-    if not TR_ON then return end
-    -- 只保最近两条: 现场往往是"保存失败 → 再发 R:CTRACE", 失败那条最值钱,
-    -- 不能被下一次点保存挤掉
-    if TR then TR_LAST = TR end
-    TR = { arg = nbytes, regs = -1, tot = -1, s = {} }
-    if rtos then
-        local ok, t = pcall(rtos.meminfo, "lua")
-        if ok and type(t) == "number" then TR.tot = t end
-    end
-    trc_sample("enter")
-end
-
--- 归一化之后调, 顺手做一次 full GC 再采样。为什么要 GC: 不主动收, used 里的
---   东西只是"看起来还在", 分不清"确实没引用了、能还回去"和"哪里还攥着它"
---   —— 现场"开机 16 秒存得下 80 点、107 秒存不下"要排除的正是后面这种。
---   11-12 起归一化改成原地(W:CFG 传 inplace), 解码表就是结果本身、没有
---   "放开 t"这一步, 所以 freed 段现在读的是"落盘之前 GC 能腾出多少",
---   不再是"那 13KB 还不还回来"(答案: 原地之后根本没有那 13KB)。
-local function trc_freed()
-    if not TR then return end
-    collectgarbage("collect")
-    trc_sample("freed")
-end
-
-local function trc_regs(n)
-    if not TR then return end
-    TR.regs = (type(n) == "table") and #(n.regs or {}) or -1
-end
-
--- 一条采样 ≈ 200B, 单独 concat 一份字符串、单独一行发出去。
---   不用 reply_json: 那要 json.encode 再抄一份, 而这条命令恰恰是在池子快死的时候
---   读的, 每一份额外拷贝都可能让它自己失败。
-local function trc_line(tr, tag)
-    if not tr then return nil end
-    local p = { string.format("%s arg=%d regs=%d tot=%d", tag, tr.arg, tr.regs, tr.tot) }
-    for i = 1, #tr.s do p[#p + 1] = tr.s[i] end
-    return table.concat(p, " | ")
-end
+-- 分阶段采样的实现搬到 svc/apply.lua (提交路径自己打点), 这里只引用。
+-- 装填仍只在开发版: reg_debug_cmds 里 apply.trc_on(true); 发布版这四个函数
+--   就是白检一次 nil, W:CFG 的行为一个字节都没变。
+local trc_sample = apply.trc_sample
+local trc_begin = apply.trc_begin
+local trc_freed = apply.trc_freed
+local trc_regs = apply.trc_regs
+local trc_line = apply.trc_line
 
 -- 提交一份【已解码】的配置表: 归一化 -> 落盘 -> 按需重启轮询 -> 平台回报。
 -- W:CFG(整行一次到) 和 W:CFINISH(分片攒齐) 共用这一条。
@@ -514,77 +450,9 @@ end
 --   行为分叉 —— 那种 bug 只会以"手动保存能成、分片保存 somehow 不能成"的
 --   形式在现场撞见, 而现场没法同时对比两条路。
 -- 返回 (true) 或 (false, 原因)。原因一律由调用方原样带进 RET:FAIL:CFG:
-local function commit_config(t)
-    -- 第二个参数 true = 在 t 上【原地】归一化, 不再新建第二张表。
-    --   11-12 现场 56 点这一段 +13048B, 那就是"归一化的第二份" —— 解码表
-    --   和归一化表同时在堆上, 一次保存的入场费因此是 decoded+norm ≈ 28KB。
-    -- ⚠️ 这里敢原地, 是因为 t 是调用方现解的私有表, 不进任何缓存;
-    --    缓存里那份(raw)必须走纯函数路径, 见 cfg.lua 12-fix-3 的约定
-    local n, err = cfgstore.normalize_poll(t, true)
-    -- inplace 之后 n == t, 所以这一段应当贴着 0(还在涨就说明没走到原地路径)
-    trc_sample("norm")
-    -- ⚠️ 归一化失败就地返回: 采样的"停在第几段"就是"死在第几步",
-    --    这里再多走一段 freed, 读的人会以为归一化过了
-    if not n then return false, tostring(err) end
-    trc_regs(n)
-    trc_freed()
-    local cur_mode = ctrl.get_mode()
-    local slot = (cur_mode == "platform") and SLOT_PULL or SLOT_POLL
-    local ok, serr
-    -- 落归一化后的 n, 不再用 save_poll(t): 后者会在内部再 normalize 一遍,
-    --   等于把 128 个寄存器表(~30KB)白造第二次
-    -- ⚠️ 外面套 pcall 只为【诊断】: 保存路径万一 raise(真机只回一句
-    --   "not enough memory", 看不到栈), 把 cfgstore.stage 带进应答里,
-    --   现场就能看出死在哪一步("@shard.seg7" = 第 7 段写盘)。
-    --   归一化产物照样原样交给保存函数, 语义一点没改。
-    local saver = (slot == SLOT_PULL) and cfgstore.save_pull_norm or cfgstore.save_poll_norm
-    local pok, a1, a2 = pcall(saver, n)
-    if pok then
-        ok, serr = a1, a2
-    else
-        ok, serr = false, "保存路径异常@" .. tostring(cfgstore.stage or "?") .. ": " .. tostring(a1)
-    end
-    -- 落盘内部那份 jencode 字符串已经还掉了, used 看不见它; 靠 max 的涨幅
-    trc_sample("saved")
-    if not ok then return false, tostring(serr or "写入失败") end
-    -- 34-fix: 进入 polling 档 (manual/platform) 时, 如果 poll 因为空配置
-    --   没起来 (34-fix 的副作用, 之前一定起来), 现在写完要把 poll 启起来,
-    --   否则用户添了表保存后什么都看不到
-    -- idle/sniff 档: poll 本来就不该起, 即便 get_mode() 算出 SLOT_POLL
-    --   也不在这两档起 (前端不会在这两档发配置, 这层防御是兜底)
-    local in_poll_mode = cur_mode == "manual" or cur_mode == "platform"
-    -- 配置提交就是在配轮询, 这里该把 poll 拉进来
-    local poll = pollmod(true)
-    if not poll then return false, "bus/poll 不可用" end
-    if poll.needs_restart(n) then
-        if poll.is_running() then
-            poll.stop()
-            poll.apply_cfg(n)
-            -- ⚠️ 必须带槽: poll.start() 不传 src 会把 curSlot 强制置成 "poll"
-            -- 第二个参数 = 刚归一化好的那份, start 里就不再 reload_cfg 了
-            poll.start(slot, n)
-        else
-            poll.apply_cfg(n)
-            if in_poll_mode then poll.start(slot, n) end
-        end
-    else
-        poll.apply_cfg(n)
-        if in_poll_mode and not poll.is_running() then
-            -- 34-fix: needs_restart 不成立但 poll 没起来 (例如:
-            --   manual 档进入时空 ds_poll → 34-fix 不起 → 用户添
-            --   寄存器表但 baud/slave 没动 → needs_restart=false →
-            --   之前没人调 poll.start). 补起
-            poll.start(slot, n)
-        end
-    end
-    if iot and iot.reply_config then pcall(iot.reply_config) end
-    -- 重启轮询(建块计划)之后采一次。11-12 起 start 拿得到 n, 不再回头
-    --   reload_cfg 解第二遍, 这一段应当只剩建块计划那点(几 KB 量级);
-    --   还是 +15KB 往上跳就说明没走到传 n 的那条路(旧版这里 +26992B,
-    --   池子 306168/307192 只剩 1024B —— 见 README 的 CTRACE 现场表)
-    trc_sample("done")
-    return true
-end
+-- 2026-12-04: 提交实现搬到 svc/apply.lua(见那里的文件头)。
+--   调用点(W:CFG / W:CFINISH / M.commit_config)一行没改。
+local commit_config = apply.commit
 
 -- ==== 分片上传的暂存状态(只在 RAM) ====
 --   为什么只放 RAM: 这条路的目的是【让单行变小】, 存储格式一点没动(还是
@@ -1782,7 +1650,7 @@ end
 --   水位判不出碎片化, 而这正是 128 点卡住的那一层。
 --   R:FRAMES/R:INFER/R:AUTODETECT 已转正进 reg_cmds
 local function reg_debug_cmds()
-    TR_ON = true                   -- 打开 W:CFG 的分阶段采样(见文件顶部说明)
+    apply.trc_on(true)              -- 打开 W:CFG 的分阶段采样(见文件顶部说明)
     M.reg("W:GC", function()
         collector.trim_cache()
         collectgarbage("collect")
@@ -2023,10 +1891,11 @@ local function reg_debug_cmds()
     --   为什么单独一条指令、不并进 RET:CFG=OK: 前端按 "RET:CFG=OK" 判成败,
     --   后面多挂一串字符就变成"保存失败", 而且产线工具同样按整行对答。
     M.reg("R:CTRACE", function()
-        if not TR then return M.reply("RET:CTRACE=empty (还没发过 W:CFG)") end
-        local one = trc_line(TR_LAST, "#1")
+        local tr, last = apply.trc_pick()
+        if not tr then return M.reply("RET:CTRACE=empty (还没发过 W:CFG)") end
+        local one = trc_line(last, "#1")
         if one then M.reply("RET:CTRACE=" .. one) end
-        M.reply("RET:CTRACE=" .. trc_line(TR, "#2"))
+        M.reply("RET:CTRACE=" .. trc_line(tr, "#2"))
     end)
 
     M.reg("W:RAWTEST", function(arg)
@@ -2108,7 +1977,13 @@ function M.init()
     return true
 end
 
-_G.vcom_handle = function(line) return M.handle(line) end
+-- 控制台钩子: main.lua 现在自己管(vcom_handle = "按需加载 svc/cmd + init")。
+--   这里只在【没有外层钩子】时才兜底, 绝不覆盖 —— 覆盖了 main 的加载器就成
+--   死循环: 首次加载 cmd 时把钩子换成 M.handle, 而 init 还没跑, 第一条指令
+--   就会撞上空的命令表(真机 2026-12-04 改按需加载时踩的点)。
+if type(_G.vcom_handle) ~= "function" then
+    _G.vcom_handle = function(line) return M.handle(line) end
+end
 
 -- $vkbox/v1 的 config.apply 也走这一条（2026-12）：
 --   平台下发的点表和前端 W:CFG 落的是同一个槽、同一套校验/分片/重启逻辑，

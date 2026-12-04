@@ -163,9 +163,28 @@ pcall(snc.start_warn_monitor, 600)
 end
 
 
-local ok, cmd = pcall(require, "svc/cmd")
-cmd = mod("cmd+prov", ok, cmd, nil)
-if cmd then pcall(cmd.init) end
+
+
+
+
+
+
+local cmd_mod, cmd_tried = nil, false
+local function load_cmd()
+if cmd_tried then return cmd_mod end
+cmd_tried = true
+local okm, m = pcall(require, "svc/cmd")
+cmd_mod = okm and m or nil
+if cmd_mod then
+pcall(cmd_mod.init)
+log.info("boot", "  cmd 按需加载完成 lua="
+.. tostring(math.floor(collectgarbage("count"))) .. "K")
+else
+log.error("boot", "  cmd 加载失败: " .. tostring(m))
+end
+return cmd_mod
+end
+mod("cmd+prov", true, "lazy", "按需加载, 不占常驻", true)
 local ok, prov = pcall(require, "sn/prov")
 prov = mod("sn/prov", ok, prov, nil)
 if prov then
@@ -269,8 +288,39 @@ end
 end)
 
 
-if cmd then
-cmd.reg("R:BOOT", function() boot_report() end)
+
+
+
+
+local function console_write(s)
+local okp, prov = pcall(require, "sn/prov")
+local id = (okp and prov and prov.uart_id) and prov.uart_id() or nil
+local u = util.try("uart")
+if id and u then pcall(u.write, id, s .. "\r\n") end
+end
+
+_G.vcom_handle = function(line)
+if line == "R:BOOT" then
+boot_report()
+return true
+end
+local n = line:match("^W:APPLYTEST=?(%d*)$")
+if n then
+local okp, lk = pcall(require, "iot/vkboxlite_link")
+local text
+if not okp or not lk or type(lk.self_test) ~= "function" then
+text = "RET:FAIL:APPLYTEST:no module"
+else
+local ok2, err = lk.self_test(tonumber(n) or 60)
+text = ok2 and ("RET:APPLYTEST=OK;" .. tostring(err))
+or ("RET:FAIL:APPLYTEST:" .. tostring(err))
+end
+console_write(text)
+return true
+end
+local c = load_cmd()
+if not c then return false end
+return c.handle(line)
 end
 
 log.info("boot", string.format("===== done %dms  lua=%d/%dK =====",

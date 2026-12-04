@@ -162,10 +162,29 @@ if snc and type(snc.start_warn_monitor) == "function" then
     pcall(snc.start_warn_monitor, 600)
 end
 
--- stage 6: 前端指令层 + 产线通道
-local ok, cmd = pcall(require, "svc/cmd")
-cmd = mod("cmd+prov", ok, cmd, nil)
-if cmd then pcall(cmd.init) end
+-- stage 6: 前端指令层(按需加载) + 产线通道
+-- ⚠️ 2026-12-04: 命令层不再开机常驻。svc/cmd 编译进堆要 69KB, 而 Lua 池
+--   307KB 在 platform 档已经用掉 280KB —— 平台下发 60 点配置那一刻正是最
+--   缺连续块的时候, 这 69KB 一压就必然 OOM(真机实测 W:APPLYTEST=60 直接
+--   "not enough memory")。现场设备没人接控制台, 命令层本来一次都用不到;
+--   改成本地第一条指令到达时才加载(见下面 _G.vcom_handle)。
+--   📌 代价: 插上前端后第一次发指令会多几十毫秒(编译 cmd 那一坨), 之后一样。
+local cmd_mod, cmd_tried = nil, false
+local function load_cmd()
+    if cmd_tried then return cmd_mod end
+    cmd_tried = true
+    local okm, m = pcall(require, "svc/cmd")
+    cmd_mod = okm and m or nil
+    if cmd_mod then
+        pcall(cmd_mod.init)
+        log.info("boot", "  cmd 按需加载完成 lua="
+            .. tostring(math.floor(collectgarbage("count"))) .. "K")
+    else
+        log.error("boot", "  cmd 加载失败: " .. tostring(m))
+    end
+    return cmd_mod
+end
+mod("cmd+prov", true, "lazy", "按需加载, 不占常驻", true)
 local ok, prov = pcall(require, "sn/prov")
 prov = mod("sn/prov", ok, prov, nil)
 if prov then
@@ -268,9 +287,40 @@ sys.taskInit(function()
     end
 end)
 
--- 注册 R:BOOT 快照指令
-if cmd then
-    cmd.reg("R:BOOT", function() boot_report() end)
+-- 控制台入口: 少数几条不依赖命令层的先就地应答, 其余按需加载 svc/cmd。
+--   为什么 R:BOOT 要留在外面: 它读的是本文件里的 BOOT_LINES, 而它就是
+--   "命令层还没加载时"最常被问的一条(前端连上先要开机快照)。
+--   为什么 W:APPLYTEST 也在外面: 它要验的正是【没人接控制台时】平台下发
+--   60 点放不放得下。走 cmd 就会先压 69KB 进来, 测出来必然偏悲观甚至假失败。
+local function console_write(s)
+    local okp, prov = pcall(require, "sn/prov")
+    local id = (okp and prov and prov.uart_id) and prov.uart_id() or nil
+    local u = util.try("uart")
+    if id and u then pcall(u.write, id, s .. "\r\n") end
+end
+
+_G.vcom_handle = function(line)
+    if line == "R:BOOT" then
+        boot_report()
+        return true
+    end
+    local n = line:match("^W:APPLYTEST=?(%d*)$")
+    if n then
+        local okp, lk = pcall(require, "iot/vkboxlite_link")
+        local text
+        if not okp or not lk or type(lk.self_test) ~= "function" then
+            text = "RET:FAIL:APPLYTEST:no module"
+        else
+            local ok2, err = lk.self_test(tonumber(n) or 60)
+            text = ok2 and ("RET:APPLYTEST=OK;" .. tostring(err))
+                or ("RET:FAIL:APPLYTEST:" .. tostring(err))
+        end
+        console_write(text)
+        return true
+    end
+    local c = load_cmd()
+    if not c then return false end
+    return c.handle(line)
 end
 
 log.info("boot", string.format("===== done %dms  lua=%d/%dK =====",

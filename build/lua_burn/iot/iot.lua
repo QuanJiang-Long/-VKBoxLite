@@ -460,11 +460,15 @@ local codec = get_codec()
 if not codec then return false, "vkboxlite 编解码不可用" end
 local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
 local pc = codec.to_poll(parsed, base)
-local okcmd, cmdmod = pcall(require, "svc/cmd")
-if not okcmd or not cmdmod or not cmdmod.commit_config then
-return false, "svc/cmd 不可用: " .. tostring(cmdmod)
+
+
+
+
+local okcmd, apmod = pcall(require, "svc/apply")
+if not okcmd or not apmod or not apmod.commit then
+return false, "svc/apply 不可用: " .. tostring(apmod)
 end
-local ok, err = cmdmod.commit_config(pc)
+local ok, err = apmod.commit(pc)
 if not ok then return false, tostring(err) end
 
 

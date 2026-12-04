@@ -460,11 +460,15 @@ local function platform_on_apply(parsed)
     if not codec then return false, "vkboxlite 编解码不可用" end
     local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
     local pc = codec.to_poll(parsed, base)
-    local okcmd, cmdmod = pcall(require, "svc/cmd")
-    if not okcmd or not cmdmod or not cmdmod.commit_config then
-        return false, "svc/cmd 不可用: " .. tostring(cmdmod)
+    -- ⚠️ 2026-12-04: 这里原来 require "svc/cmd" 再取 commit_config ——
+    --   等于在"内存最紧的一秒"现拉 69KB 的命令层进来(真机实测: 60 点报文
+    --   11KB + 点表 12KB + JSON 5KB 已经要 28KB 连续, 池子只剩 27KB)。
+    --   提交那条路单独在 svc/apply.lua, 只占几 KB, 平台下发不再惊动命令层。
+    local okcmd, apmod = pcall(require, "svc/apply")
+    if not okcmd or not apmod or not apmod.commit then
+        return false, "svc/apply 不可用: " .. tostring(apmod)
     end
-    local ok, err = cmdmod.commit_config(pc)
+    local ok, err = apmod.commit(pc)
     if not ok then return false, tostring(err) end
     -- 平台对账用的版本号: 用下发包里的 baseRevision(与探针实测一致),
     -- 不是内容哈希 —— 平台 publish-status 认的是这个数字。

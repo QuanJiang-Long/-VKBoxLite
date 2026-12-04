@@ -133,6 +133,9 @@ end
 local function load_cmd(debug_on)
     _G.DEBUG = debug_on or nil
     package.loaded["svc/cmd"] = nil
+    -- 2026-12-04: 提交路径(含 trc 采样)搬到 svc/apply, 它也在加载期取 rtos,
+    -- 必须一起重载 —— 不然"没有 rtos"那条用例读到的是上个实例的 rtos。
+    package.loaded["svc/apply"] = nil
     package.loaded["util"] = nil
     local m = require "svc/cmd"
     m.init()
