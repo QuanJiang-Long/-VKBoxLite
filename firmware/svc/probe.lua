@@ -159,10 +159,13 @@ function M.clr_pull()
     if not okc or not cfgstore or type(cfgstore.clear_pull) ~= "function" then
         return "RET:FAIL:CLRPULL:cfgstore 不可用"
     end
-    local ok, err, wrote = pcall(cfgstore.clear_pull)
-    if not ok then return "RET:FAIL:CLRPULL:" .. tostring(err) end
-    if not err then return "RET:FAIL:CLRPULL:" .. tostring(wrote) end
-    return "RET:CLRPULL=OK;cleared:" .. (wrote and "platform 配置" or "")
+    -- ⚠️ pcall 多返回一层: (pcall成功, ret1, ret2, ret3)
+    --   clear_pull 返回 (ok, err, wrote) —— wrote = 是否真的清掉了东西
+    --   (槽本来就是空的时候是 false, 不能报"已清空"骗用户)。
+    local pok, r1, r2, r3 = pcall(cfgstore.clear_pull)
+    if not pok then return "RET:FAIL:CLRPULL:" .. tostring(r1) end
+    if not r1 then return "RET:FAIL:CLRPULL:" .. tostring(r2) end
+    return "RET:CLRPULL=OK;cleared:" .. (r3 and "platform 配置" or "(本来就是空的)")
 end
 
 function M.handle(line)
