@@ -16,11 +16,31 @@
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
 local util = require "util"
 local log = util.log()
 local rtos = util.try("rtos")
+local json = util.try("json")
 
 local M = {}
+
+local function j(t)
+if not json then return "{}" end
+local ok, s = pcall(json.encode, t)
+if ok and type(s) == "string" then return s end
+return "{}"
+end
 
 
 
@@ -91,8 +111,65 @@ end
 return lk.reserve_cmd(n)
 end
 
+
+
+
+
+function M.stat()
+local parts = {}
+local okc, ctrl = pcall(require, "bus/ctrl")
+if okc and ctrl and type(ctrl.status) == "function" then
+local ok, m = pcall(ctrl.status)
+if ok and m then parts[#parts + 1] = '"mode":' .. j(m) end
+end
+local okd, collector = pcall(require, "data/collector")
+if okd and collector and type(collector.stats) == "function" then
+local ok, d = pcall(collector.stats)
+if ok and d then parts[#parts + 1] = '"data":' .. j(d) end
+end
+local okg, guard = pcall(require, "svc/guard")
+if okg and guard and type(guard.status) == "function" then
+local ok, g = pcall(guard.status)
+if ok and g then parts[#parts + 1] = '"guard":' .. j(g) end
+end
+local oki, iot = pcall(require, "iot/iot")
+if oki and iot and type(iot.status) == "function" then
+local ok, it = pcall(iot.status)
+if ok and it then parts[#parts + 1] = '"mqtt":' .. j(it) end
+end
+return "RET:STAT={" .. table.concat(parts, ",") .. "}"
+end
+
+
+function M.bind()
+local okl, lk = pcall(require, "iot/vkboxlite_link")
+if not okl or not lk or type(lk.status) ~= "function" then
+return "RET:FAIL:BIND:no module"
+end
+local ok, st = pcall(lk.status)
+if not ok then return "RET:FAIL:BIND:" .. tostring(st) end
+return "RET:BIND=" .. j(st)
+end
+
+
+
+
+function M.clr_pull()
+local okc, cfgstore = pcall(require, "cfg")
+if not okc or not cfgstore or type(cfgstore.clear_pull) ~= "function" then
+return "RET:FAIL:CLRPULL:cfgstore 不可用"
+end
+local ok, err, wrote = pcall(cfgstore.clear_pull)
+if not ok then return "RET:FAIL:CLRPULL:" .. tostring(err) end
+if not err then return "RET:FAIL:CLRPULL:" .. tostring(wrote) end
+return "RET:CLRPULL=OK;cleared:" .. (wrote and "platform 配置" or "")
+end
+
 function M.handle(line)
 if line == "R:MEM" then return true, M.mem() end
+if line == "R:STAT" then return true, M.stat() end
+if line == "R:BIND" then return true, M.bind() end
+if line == "W:CLRPULL" then return true, M.clr_pull() end
 local n = line:match("^W:RESERVE=(%d*)$")
 if n then return true, M.reserve(tonumber(n) or 0) end
 return false, nil

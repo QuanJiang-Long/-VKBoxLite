@@ -46,7 +46,9 @@ local M = {}
 
 
 
-local RESERVE_N = 32768
+
+
+local RESERVE_N = 40960
 
 
 local RESERVE_SIZES = { 32768, 24576, 16384, 12288, 8192 }

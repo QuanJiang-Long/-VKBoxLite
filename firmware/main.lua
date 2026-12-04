@@ -7,7 +7,7 @@ main.lua - 启动编排
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-04-vkbox-v5"
+BUILD_ID = "2026-12-04-vkbox-v6"
 -- 发布版开关: true=发布, false=开发。改 lua/_build_flag.lua 即可切版本。
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -300,6 +300,8 @@ local function console_write(s)
 end
 
 _G.vcom_handle = function(line)
+    -- 命令层已经加载 → 全部交给它(它是完整实现, 给得更全)
+    if cmd_mod then return cmd_mod.handle(line) end
     if line == "R:BOOT" then
         boot_report()
         return true
@@ -318,9 +320,12 @@ _G.vcom_handle = function(line)
         console_write(text)
         return true
     end
-    -- 轻量诊断(R:MEM / W:RESERVE): 也不加载命令层 —— platform 档的池子
-    --   就那么点, 命令层一进来就量不出"还剩多少连续空间"了(那才是命门)。
-    if line == "R:MEM" or line:match("^W:RESERVE=") then
+    -- 轻量诊断/轻量读命令: 也不加载命令层 —— platform 档的池子就那么点,
+    --   命令层一进来就量不出"还剩多少连续空间"了(那才是命门); 而且 60 点
+    --   配置落盘之后命令层的【源码 42KB】根本进不来, 这几条要能顶上,
+    --   否则设备会变成"控制台失联"(见 svc/probe.lua 文件头)。
+    if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
+        or line == "W:CLRPULL" or line:match("^W:RESERVE=") then
         local okp, probe = pcall(require, "svc/probe")
         if okp and probe then
             local handled, text = probe.handle(line)

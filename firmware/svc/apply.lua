@@ -179,6 +179,16 @@ function M.commit(t)
     -- 落盘内部那份 jencode 字符串已经还掉了, used 看不见它; 靠 max 的涨幅
     trc_sample("saved")
     if not ok then return false, tostring(serr or "写入失败") end
+    -- ⚠️ 2026-12-04: 落盘完立刻放掉【配置解码缓存】(cfg.lua 那份)。
+    --   它装的是整份配置的解码表 + 各分片的原始 JSON, 60 行十几 KB ——
+    --   而它缓存的正是刚落盘的那份(下次要读再从 fskv 解一遍就行)。
+    --   真机实测: 60 点配置落盘后池子的常驻涨 25KB(其中就有这份缓存),
+    --   最大连续块从 14336 掉到 10240 —— 平台再推一次 11KB 的报文就进不来了。
+    --   这份是纯缓存, 放掉不影响任何东西(fskv 里的内容一个字没动)。
+    --   ⚠️ 这里【不】额外 collectgarbage: 提交路径上一律不多做 GC(发布版的
+    --   停顿预算, 见 tests/lua/test_cmd_ctrace.lua 那条断言)。缓存里的引用
+    --   一去掉, 下一次自然 GC 就把这块还回池子 ✔。
+    if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
     -- 34-fix: 进入 polling 档 (manual/platform) 时, 如果 poll 因为空配置
     --   没起来 (34-fix 的副作用, 之前一定起来), 现在写完要把 poll 启起来,
     --   否则用户添了表保存后什么都看不到

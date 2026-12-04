@@ -9,7 +9,19 @@ svc/probe.lua —— 轻量诊断: 不加载 svc/cmd 就能应答的几条
 
 命令:
   R:MEM          内存口径(与 svc/cmd.lua 的 R:MEM 同格式, 前端/工具都能认)
+  R:STAT         状态(与 svc/cmd.lua 的 R:STAT 同形: mode/data/guard/mqtt)
+  R:BIND         平台绑定状态($vkbox/v1)
+  W:CLRPULL      清空平台槽(ds_pull)
   W:RESERVE=<n>  占住/放掉一块【连续】空间(n=0 = 放掉)—— 见 link 的预留块
+
+⚠️ 为什么要顶替命令层(2026-12-04 真机):
+  60 点配置一落盘, 池子的常驻就涨 25KB(poll 的 lastCfg + collector 的 60 个点
+  + 帧环), 最大连续块从 14336 掉到 10240 —— 而 svc/cmd 的【源码】就 42KB,
+  那个状态下它【永远加载不进去】(空闲总共才 30~48KB, 还是碎的)。
+  后果: 设备变成"控制台失联"—— 前端连不上、状态读不到。
+  所以这几条读命令 + 清槽命令走【不依赖命令层】的路: 它们要用到的模块
+  (ctrl/collector/guard/iot/cfg)本来就常驻, 拼一份状态不额外占什么。
+  命令层加载之后这些命令仍然归命令层管(它给得更全)—— 见 main.lua 的分派。
 
 ⚠️ R:MEM 的副作用(要知道再用): 试分配成功后立刻丢掉回收, 但那块空间会
   变成池里的一个空洞, 后面的大块申请可能就借着它成功了。所以 "查一次内存
@@ -19,8 +31,16 @@ svc/probe.lua —— 轻量诊断: 不加载 svc/cmd 就能应答的几条
 local util = require "util"
 local log = util.log()
 local rtos = util.try("rtos")
+local json = util.try("json")
 
 local M = {}
+
+local function j(t)
+    if not json then return "{}" end
+    local ok, s = pcall(json.encode, t)
+    if ok and type(s) == "string" then return s end
+    return "{}"
+end
 
 -- 试分配阶梯, 量【最大连续块】。
 --   为什么是"最大连续块"而不是总量: LuatOS 的分配器不合并相邻空闲块 ——
@@ -91,8 +111,65 @@ function M.reserve(n)
     return lk.reserve_cmd(n)
 end
 
+-- R:STAT: 与 svc/cmd.lua 的 R:STAT 同形(mode/data/guard/mqtt 四段)。
+--   为什么能在【不加载命令层】的情况下拼出来: 这四段要的模块
+--   (bus/ctrl / data/collector / svc/guard / iot/iot)本来就常驻在 platform
+--   档里, 拼一份状态不额外占什么 —— 而命令层在那个池子状态下根本进不来。
+function M.stat()
+    local parts = {}
+    local okc, ctrl = pcall(require, "bus/ctrl")
+    if okc and ctrl and type(ctrl.status) == "function" then
+        local ok, m = pcall(ctrl.status)
+        if ok and m then parts[#parts + 1] = '"mode":' .. j(m) end
+    end
+    local okd, collector = pcall(require, "data/collector")
+    if okd and collector and type(collector.stats) == "function" then
+        local ok, d = pcall(collector.stats)
+        if ok and d then parts[#parts + 1] = '"data":' .. j(d) end
+    end
+    local okg, guard = pcall(require, "svc/guard")
+    if okg and guard and type(guard.status) == "function" then
+        local ok, g = pcall(guard.status)
+        if ok and g then parts[#parts + 1] = '"guard":' .. j(g) end
+    end
+    local oki, iot = pcall(require, "iot/iot")
+    if oki and iot and type(iot.status) == "function" then
+        local ok, it = pcall(iot.status)
+        if ok and it then parts[#parts + 1] = '"mqtt":' .. j(it) end
+    end
+    return "RET:STAT={" .. table.concat(parts, ",") .. "}"
+end
+
+-- R:BIND: 平台绑定状态($vkbox/v1), 与 svc/cmd.lua 的 R:BIND 同源
+function M.bind()
+    local okl, lk = pcall(require, "iot/vkboxlite_link")
+    if not okl or not lk or type(lk.status) ~= "function" then
+        return "RET:FAIL:BIND:no module"
+    end
+    local ok, st = pcall(lk.status)
+    if not ok then return "RET:FAIL:BIND:" .. tostring(st) end
+    return "RET:BIND=" .. j(st)
+end
+
+-- W:CLRPULL: 清空平台槽(ds_pull)。跟 svc/cmd.lua 的同名命令同一套存储操作,
+--   区别只是这里不经过命令层 —— 60 点配置落盘后命令层进不来, 而"把平台
+--   槽清回干净状态"(复测/切档前)必须还能做。
+function M.clr_pull()
+    local okc, cfgstore = pcall(require, "cfg")
+    if not okc or not cfgstore or type(cfgstore.clear_pull) ~= "function" then
+        return "RET:FAIL:CLRPULL:cfgstore 不可用"
+    end
+    local ok, err, wrote = pcall(cfgstore.clear_pull)
+    if not ok then return "RET:FAIL:CLRPULL:" .. tostring(err) end
+    if not err then return "RET:FAIL:CLRPULL:" .. tostring(wrote) end
+    return "RET:CLRPULL=OK;cleared:" .. (wrote and "platform 配置" or "")
+end
+
 function M.handle(line)
     if line == "R:MEM" then return true, M.mem() end
+    if line == "R:STAT" then return true, M.stat() end
+    if line == "R:BIND" then return true, M.bind() end
+    if line == "W:CLRPULL" then return true, M.clr_pull() end
     local n = line:match("^W:RESERVE=(%d*)$")
     if n then return true, M.reserve(tonumber(n) or 0) end
     return false, nil

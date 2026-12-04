@@ -7,7 +7,7 @@
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-04-vkbox-v5"
+BUILD_ID = "2026-12-04-vkbox-v6"
 
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -300,6 +300,8 @@ if id and u then pcall(u.write, id, s .. "\r\n") end
 end
 
 _G.vcom_handle = function(line)
+
+if cmd_mod then return cmd_mod.handle(line) end
 if line == "R:BOOT" then
 boot_report()
 return true
@@ -320,7 +322,10 @@ return true
 end
 
 
-if line == "R:MEM" or line:match("^W:RESERVE=") then
+
+
+if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
+or line == "W:CLRPULL" or line:match("^W:RESERVE=") then
 local okp, probe = pcall(require, "svc/probe")
 if okp and probe then
 local handled, text = probe.handle(line)

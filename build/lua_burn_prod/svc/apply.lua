@@ -184,6 +184,16 @@ if not ok then return false, tostring(serr or "写入失败") end
 
 
 
+
+
+
+
+if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+
+
+
+
+
 local in_poll_mode = cur_mode == "manual" or cur_mode == "platform"
 
 local poll = pollmod(true)
