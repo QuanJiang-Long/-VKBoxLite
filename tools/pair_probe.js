@@ -155,6 +155,13 @@ function regFrame(cred, p) {
   }
 
   // ---- 3. 正式连接 ----
+  // --pair-only: 只做 claim/prepare/activate, 不代设备发 config.report/
+  //   node.register/telemetry —— 真机跑的时候那些帧由设备自己发,
+  //   PC 抢先发会让平台那边出现两份节点档案(PC 造的 A1..A60 和设备造的)。
+  if (argv.includes("--pair-only")) {
+    console.log("--pair-only: 只配对, 不代设备发帧");
+    process.exit(0);
+  }
   const c = new MqttWs();
   const inbox = [];
   c.onPub = (topic, payload) => {

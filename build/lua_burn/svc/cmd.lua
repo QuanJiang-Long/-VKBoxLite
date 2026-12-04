@@ -662,6 +662,12 @@ collectgarbage("collect")
 local ok, s = pcall(string.rep, "x", n)
 if ok and type(s) == "string" and #s == n then
 last_ok = n
+
+
+
+
+s = nil
+collectgarbage("collect")
 else
 first_fail = n
 break
@@ -1809,6 +1815,8 @@ end
 end
 end
 end
+
+
 
 local last_ok, first_fail = max_block({ 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384 })
 p[#p + 1] = string.format("max:%d fail:%d", last_ok, first_fail)

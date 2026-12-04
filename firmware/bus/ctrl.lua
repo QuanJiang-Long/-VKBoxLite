@@ -176,8 +176,16 @@ function M.switch_mode(mode, from_boot)
             stop_sniff()
             switch_delay()
         end
-        -- 进 manual/platform 档必然要起轮询, 这里直接把 poll 拉进来
-        local pm = pollmod(true)
+        -- ⚠️ 2026-12-03: 别在这里就把 bus/poll 拉进来(pollmod(true) = 17KB 常驻堆)。
+        --   platform 档的槽(ds_pull)在平台下发配置之前是空的 —— 那时候根本不需要
+        --   轮询引擎, 却先把 17KB 背在身上, 于是:
+        --     池里最大连续块从 6K 掉到 3K -> mqtt.create 那次大分配申请不到 ->
+        --     "E/mem memory allocation failed" -> VM 退出 -> 设备重启。
+        --   (真机实测: 切 platform 档就重启, 而同样内存下切 manual 档没事)
+        --   现在: 先用 pollmod(false) 问"加载过没有"(没加载就没有可停的),
+        --   真的要起轮询了(下面 have_cfg 为真)才加载 —— 那时正好是配置刚落盘、
+        --   池子刚被腾过的时候。
+        local pm = pollmod(false)
         if pm and pm.is_running() then pm.stop() end
         -- 档位先切再起轮询: iot.set_manual 会断开重连换订阅清单, 必须在
         -- 拉取握手之前就位, 否则 hello 发出去没人应答(platform 才需要)。
@@ -215,6 +223,10 @@ function M.switch_mode(mode, from_boot)
             --   + 把结果直接交给 start(start 拿到 c 就不再 reload_cfg), 全程零副本。
             local cfg = (slot == SLOT_PULL) and cfgstore.load_pull() or cfgstore.load_poll()
             local n = nil
+            -- ⚠️ 2026-12-03: 到这一步才加载 bus/poll(17KB)。见上面 pollmod(false)
+            --   那段的理由: platform 档空槽时背这 17KB 会把最大连续块压到 3K,
+            --   mqtt.create 直接申请失败 -> 设备重启。
+            if not pm then pm = pollmod(true) end
             if cfg and pm then n = cfgstore.normalize_poll(cfg, true) end
             -- pm 为 nil = bus/poll 加载失败(模块缺失), 当成起不来
             -- (n 可能为 nil: 归一化不过, start 里会退回 reload_cfg 自己再来一次)

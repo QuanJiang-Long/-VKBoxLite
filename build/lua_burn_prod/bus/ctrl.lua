@@ -177,7 +177,15 @@ stop_sniff()
 switch_delay()
 end
 
-local pm = pollmod(true)
+
+
+
+
+
+
+
+
+local pm = pollmod(false)
 if pm and pm.is_running() then pm.stop() end
 
 
@@ -215,6 +223,10 @@ if have_cfg then
 
 local cfg = (slot == SLOT_PULL) and cfgstore.load_pull() or cfgstore.load_poll()
 local n = nil
+
+
+
+if not pm then pm = pollmod(true) end
 if cfg and pm then n = cfgstore.normalize_poll(cfg, true) end
 
 

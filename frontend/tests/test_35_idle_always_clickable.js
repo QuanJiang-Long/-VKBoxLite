@@ -17,6 +17,11 @@ const appJs = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js'), 
   .replace(/\r\n/g, '\n');
 const iotLua = fs.readFileSync(path.join(__dirname, '..', '..', 'firmware', 'iot', 'iot.lua'), 'utf8')
   .replace(/\r\n/g, '\n');
+// ⚠️ 2026-12-03: 手动档的实现搬到 firmware/iot/manual.lua 了(惰性加载, platform 档
+//   不背这份代码)。这句提示语在手动档的连接失败提示里, 所以两个文件都要看。
+const manualLua = fs.readFileSync(path.join(__dirname, '..', '..', 'firmware', 'iot', 'manual.lua'), 'utf8')
+  .replace(/\r\n/g, '\n');
+const iotAll = iotLua + '\n' + manualLua;
 
 // === 测 1: setPortState 中 mcIdle 不加 .locked ===
 // 用 indexOf 取完整函数 (regex 会被函数内的 } 干扰)
@@ -56,9 +61,9 @@ if (clickHandler) {
 // === 测 3: 错误提示词已改 ===
 // 之前: "或补用户名密码" (35-fix 改之前)
 // 之后: "或补用户密码/凭证密码"
-assertEq(/或补用户密码\/凭证密码/.test(iotLua), true,
-  'iot.lua: 错误提示词改为 "或补用户密码/凭证密码"');
-assertEq(/或补用户名密码/.test(iotLua), false,
+assertEq(/或补用户密码\/凭证密码/.test(iotAll), true,
+  'iot/manual.lua: 错误提示词改为 "或补用户密码/凭证密码"');
+assertEq(/或补用户名密码/.test(iotAll), false,
   'iot.lua: 不再有旧的 "或补用户名密码" 提示词');
 
 console.log('PASS: 35-fix idle 永远是逃生口 + 错误提示词改 (3 个分类通过)');

@@ -662,6 +662,12 @@ local function max_block(steps)
         local ok, s = pcall(string.rep, "x", n)
         if ok and type(s) == "string" and #s == n then
             last_ok = n
+            -- ⚠️ 关键: 立刻把这串丢掉并回收。
+            --   不丢的话它一直活着 -> 下一档就申请不到(量出来的是"我自己占着"
+            --   的假数字), 函数返回后还留下一堆空洞把堆打碎 ——
+            --   真机现场表现: "查一次 R:MEM, 设备反而更容易崩"。
+            s = nil
+            collectgarbage("collect")
         else
             first_fail = n
             break
@@ -1809,7 +1815,9 @@ local function reg_debug_cmds()
                 end
             end
         end
-        -- 阶梯挪进 max_block 了: W:CBEGIN 也要量同一个数, 两处口径必须一样
+        -- 阶梯挪进 max_block 了: W:CBEGIN 也要量同一个数, 两处口径必须一样。
+        -- ⚠️ max_block 里每档探完就把那串丢掉回收, 所以这次探测对堆没有净损伤
+        --   (以前那串一直活着, 量的是"我自己占着"的假数字, 还留下空洞)。
         local last_ok, first_fail = max_block({ 1024, 2048, 3072, 4096, 6144, 8192, 12288, 16384 })
         p[#p + 1] = string.format("max:%d fail:%d", last_ok, first_fail)
         M.reply("RET:MEM=" .. table.concat(p, " "))
