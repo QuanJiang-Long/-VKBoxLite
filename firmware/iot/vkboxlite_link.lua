@@ -549,6 +549,15 @@ function M.self_test(n)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
     local t = topics(b)
+    -- 先回收一轮: 自检要尽量给"真落盘"一个干净的起点(前端轮询留下的
+    -- 垃圾先清掉), 这样测出来的是链路本身要多少, 而不是被观测工具拖累
+    collectgarbage("collect")
+    local mi = (dep("rtos", "rtos") or {})
+    local used0 = 0
+    if type(mi.meminfo) == "function" then
+        local okm, _, u = pcall(mi.meminfo, "lua")
+        if okm and type(u) == "number" then used0 = u end
+    end
     local body, err = M.build_self_test(b, n)
     if not body then return false, tostring(err) end
     if S.cli then
@@ -562,8 +571,13 @@ function M.self_test(n)
     if action ~= "apply" and action ~= "dup" then
         return false, "on_frame 没受理: " .. tostring(action)
     end
-    return true, string.format("%s points, %dB, action=%s",
-        tostring(tonumber(n) or 60), #body, tostring(action))
+    local used1 = 0
+    if type(mi.meminfo) == "function" then
+        local okm, _, u = pcall(mi.meminfo, "lua")
+        if okm and type(u) == "number" then used1 = u end
+    end
+    return true, string.format("%s points, %dB, action=%s, luaUsed=%d->%d",
+        tostring(tonumber(n) or 60), #body, tostring(action), used0, used1)
 end
 
 function M.publish_telemetry(items, nodeKey)

@@ -549,6 +549,15 @@ function M.self_test(n)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
 local t = topics(b)
+
+
+collectgarbage("collect")
+local mi = (dep("rtos", "rtos") or {})
+local used0 = 0
+if type(mi.meminfo) == "function" then
+local okm, _, u = pcall(mi.meminfo, "lua")
+if okm and type(u) == "number" then used0 = u end
+end
 local body, err = M.build_self_test(b, n)
 if not body then return false, tostring(err) end
 if S.cli then
@@ -562,8 +571,13 @@ local ot, op, action = M.on_frame(t.cmd, body)
 if action ~= "apply" and action ~= "dup" then
 return false, "on_frame 没受理: " .. tostring(action)
 end
-return true, string.format("%s points, %dB, action=%s",
-tostring(tonumber(n) or 60), #body, tostring(action))
+local used1 = 0
+if type(mi.meminfo) == "function" then
+local okm, _, u = pcall(mi.meminfo, "lua")
+if okm and type(u) == "number" then used1 = u end
+end
+return true, string.format("%s points, %dB, action=%s, luaUsed=%d->%d",
+tostring(tonumber(n) or 60), #body, tostring(action), used0, used1)
 end
 
 function M.publish_telemetry(items, nodeKey)
