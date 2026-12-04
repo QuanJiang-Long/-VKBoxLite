@@ -40,26 +40,44 @@ local collector = require "data/collector"
 local N = 64          -- 现场就是 64 个地址
 local PER_LIMIT = 600 -- 每地址常驻上限(字节) —— 12-fix-9 之后的目标
 
--- 干净起点
+-- 填 N 个地址: 累加器行 + dtype 判型历史 + 数据点。
+-- off 用来错开两轮的地址(第二轮不能复用第一轮的地址, 否则累加器行是就地
+-- 更新, 增量会接近 0, 那就量不出"每地址"的成本)。
+local function fill(off)
+  for i = 0, N - 1 do
+    local addr = off + i * 10
+    -- ① 累加器行: 请求 + 应答
+    mon.test_note_req(1, addr, 1, 3)
+    mon.test_note_rsp(1, addr, i, 'uint16', 100)
+    -- ② dtype 判型历史: 走 pushHistory(单测钩子)。现场每帧每个地址都推一次,
+    --    推满 5 帧就是"这个地址最近 5 帧都是这个类型"
+    for _ = 1, 5 do mon.test_push_history('reg' .. addr, 'uint16') end
+    -- ③ 数据点: hex 每个地址都不一样(现场每帧的 hex 都不同)
+    local hex = string.format('02 03 02 %02X %02X', i, i + 1)
+    collector.push_data(addr, 'reg' .. addr, hex, i, 1700000000 + i, 'uint16', 100, 'ok')
+  end
+end
+
+-- ⚠️ 2026-12-04: 为什么先"填一轮"再量一轮:
+--   Lua 的全局字符串表按 1024 个槽一级一级长(32 位机上一级正好 4KB), 而
+--   collectgarbage("count") 量的是【这一段窗口里新分配的字节】。只要窗口里
+--   赶上字符串表长一级, 那 4KB 就被摊进"每地址常驻"里 —— 表现为每地址凭空
+--   多 64 字节(4KB / 64 个地址), 而数据结构一个字节都没变。
+--   真撞到过: 2026-12-04 摘 core/config 里一批没人用的常量(老平台协议那批),
+--   字符串表因此小了一级, 窗口里正好补长回来, 这个用例就假红了(635 > 600)。
+--   第一轮只用来把字符串表撑好(Lua 5.3 的字符串表只涨不缩), 第二轮才量。
+fill(0)
+collectgarbage("collect")
+collectgarbage("collect")
+
+-- 干净起点(结构清空; 字符串表留着 —— 它正是要排除掉的那个变量)
 mon.test_reset_acc()
-if collector.clear_data then collector.clear_data() end
+collector.clear_all()
 collectgarbage("collect")
 collectgarbage("collect")
 local kb0 = collectgarbage("count")
 
-for i = 0, N - 1 do
-  local addr = i * 10
-  -- ① 累加器行: 请求 + 应答
-  mon.test_note_req(1, addr, 1, 3)
-  mon.test_note_rsp(1, addr, i, 'uint16', 100)
-  -- ② dtype 判型历史: 走 pushHistory(单测钩子)。现场每帧每个地址都推一次,
-  --    推满 5 帧就是"这个地址最近 5 帧都是这个类型"
-  for _ = 1, 5 do mon.test_push_history('reg' .. addr, 'uint16') end
-  -- ③ 数据点: hex 每个地址都不一样(现场每帧的 hex 都不同)
-  local hex = string.format('02 03 02 %02X %02X', i, i + 1)
-  collector.push_data(addr, 'reg' .. addr, hex, i, 1700000000 + i, 'uint16', 100, 'ok')
-end
-
+fill(10000)
 collectgarbage("collect")
 collectgarbage("collect")
 local kb1 = collectgarbage("count")

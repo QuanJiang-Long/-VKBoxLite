@@ -172,7 +172,10 @@ const mappings = [
   ['snStMode', 'manual_on'],
   ['snStPub', 'pubTopics'],
   ['snStSub', 'sub'],
-  ['snStExtraTopics', 'platformExtraTopics'],
+  // ⚠️ 2026-12-04: 这一格原来填的是 platformExtraTopics 拼出来的 10 条老
+  //   topic(D2/D2n)。老平台协议已摘, sniff 档连的是用户自己的 broker,
+  //   本来就不订那些地址 —— 现在如实留 '--'(代码里直接给 kv-pre bad)。
+  ['snStExtraTopics', 'kv-pre'],
   ['snStSubed', 'subscribed'],
   ['snStKeepSession', 'keep_session'],
 ];

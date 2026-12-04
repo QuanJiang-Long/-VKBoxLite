@@ -428,6 +428,18 @@ async function readBind() {
     const d = r.data || {};
     if (d.paired) {
       bindHint('已绑定 ' + (d.bindingId || '') + ' · ' + (d.host || '') + ':' + (d.port || ''));
+      // ⚠️ 2026-12-04: 平台档的 topic 在 $vkbox/v1, 设备 R:BIND 一起报回来 ——
+      //   老那套 /sys/thing/...(U1~U7/D1~D4)平台侧暂时用不了, 已摘掉。
+      const t = d.topics || {};
+      const lines = [];
+      if (t.cmd) lines.push('订阅: ' + t.cmd);
+      if (t.tele) lines.push('上报: ' + t.tele);
+      if (t.result) lines.push('回执: ' + t.result);
+      if (t.request) lines.push('请求: ' + t.request);
+      if (lines.length) {
+        bindHint('已绑定 ' + (d.bindingId || '') + ' · ' + (d.host || '') + ':' + (d.port || '')
+          + ' · ' + lines.join('  |  '));
+      }
       status('设备已绑定平台（' + (d.bindingId || '') + '）', true);
     } else {
       bindHint('未绑定');

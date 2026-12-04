@@ -7,7 +7,7 @@
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-04-vkbox-v2"
+BUILD_ID = "2026-12-04-vkbox-v3"
 
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE

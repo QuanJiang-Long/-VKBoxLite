@@ -310,11 +310,8 @@ local function default_client_id(did)
     return did .. "_"
 end
 
-local function get_topic()
-    local did = device_id()
-    if not did or did == "" then return nil end
-    return string.format(cfg.PLATFORM_GET_TOPIC, did)
-end
+-- 2026-12-04: 这里原来有个 get_topic() 拼老平台的 /sys/thing/gw/config/get/{sn},
+--   全仓库零调用(老协议摘掉后就死了), 一并删掉。
 
 -- ⚠️ 12-fix-3 (2026-10-28): c 可选 —— 传进来就复用, 不要再 active_cfg()。
 --   build_items() 一次调用里原来要 active_cfg() 两次(自己一次 + alias_map()

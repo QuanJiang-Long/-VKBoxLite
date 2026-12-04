@@ -217,11 +217,6 @@ if not did or did == "" then return nil end
 return (tpl:gsub("{sn}", did))
 end
 
-local function fmt_const(tpl, did)
-if not did or did == "" then return nil end
-return string.format(tpl, did)
-end
-
 function M.profile(did)
 local c = M.load()
 if c.manual_on then
@@ -234,15 +229,16 @@ sub = resolve(c.sub_topic, did),
 pub_topics = p and { p } or {},
 }
 end
-local pub = fmt_const(cfg.PLATFORM_PUB_TOPIC, did)
+
+
+
+
+
 return {
 user = "", pass = c.auto.pass,
-pub = pub,
-sub = fmt_const(cfg.PLATFORM_GET_TOPIC, did),
-
-
-
-pub_topics = pub and { pub .. "-1" } or {},
+pub = nil,
+sub = nil,
+pub_topics = {},
 }
 end
 

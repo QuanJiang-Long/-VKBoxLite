@@ -3276,10 +3276,11 @@ function mockReply(line) {
         poll: { baud: 9600, databits: 8, stopbits: 1, parity: 0, slave: 1, regs: regs },
         skipped: [],
         mqtt: {
-          pub: '/sys/thing/node/property/post/' + (MOCK.sn || '11802026092600016') + '-1',
+          // ⚠️ 2026-12-04: 平台档 topic 已是 $vkbox/v1(老那套已摘), mock 跟真值
+          pub: '$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/telemetry/nk-1',
           // 32-fix: 实际发送的 topic 列表 (和设备 profile().pub_topics 对齐)
-          pub_topics: ['/sys/thing/node/property/post/' + (MOCK.sn || '11802026092600016') + '-1'],
-          sub: '/sys/thing/gw/function/get/' + (MOCK.sn || '11802026092600016')
+          pub_topics: ['$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/telemetry/nk-1'],
+          sub: '$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/command'
         }
       });
     }
@@ -3294,15 +3295,13 @@ function mockReply(line) {
     stat: { want_run: true, connected: true, subscribed: true,
             device_id: 'VK20260925001', published: MOCK.published,
             user: 'VK20260925001', client_id: 'VK20260925001_',
-            // 生效发布/生效订阅：当前档次实际在用的两条成品 topic
-            pub: '/sys/thing/node/property/post/VK20260925001-1',
+            // ⚠️ 2026-12-04: 老那套 /sys/thing/...(U1~U7/D1~D4)平台侧暂时用不了,
+            //   已摘掉; 平台档(自动档)的收发全在 $vkbox/v1 —— mock 按真值写。
+            pub: '$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/telemetry/nk-1',
             // 32-fix: 实际发送的 topic 列表 (和设备 M.status().pub_topics 对齐)
-            pub_topics: ['/sys/thing/node/property/post/VK20260925001-1'],
-            sub: '/sys/thing/gw/config/get/VK20260925001',
-            subs: ['/sys/thing/gw/config/get/VK20260925001',
-                   '/sys/thing/gw/function/get/VK20260925001',
-                   '/sys/thing/gw/property/set/VK20260925001',
-                   '/sys/thing/gw/property/get/VK20260925001'],
+            pub_topics: ['$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/telemetry/nk-1'],
+            sub: '$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/command',
+            subs: ['$vkbox/v1/b/84a53bf4-727d-4561-a305-2cf3ee792da7/c/3/command'],
             manual_on: MOCK.mqtt.manual_on,
             failed: 0, last_pub: 0, last_err: '', backoff: 1, dirty: false,
             sn: 'VK20260925001' }

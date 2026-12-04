@@ -59,11 +59,18 @@ if (pollStartBlock) {
     'ctrl.lua 有 34-fix 注释 (空配置不起轮询)');
 }
 
-// === 3. cmd.lua: 配置提交路径补 poll.start (34-fix 兜底) ===
+// === 3. svc/apply.lua: 配置提交路径补 poll.start (34-fix 兜底) ===
 // (2026-11-11 起 W:CFG/W:CFINISH 的提交逻辑收敛进 commit_config(), 两条
 //  上传路径共用 —— poll.start 兜底也跟着搬进去了)
-const commitFn = cmdLua.match(/local function commit_config\(t\)[\s\S]+?\nend/);
-assertEq(!!commitFn, true, '能找到 commit_config 函数');
+// ⚠️ 2026-12-04: commit_config 的实现搬到 svc/apply.lua 了(见那里的文件头:
+//   平台下发那一刻内存最紧, 不能为了落盘把 69KB 的命令层拉进来)。cmd.lua 里
+//   现在只有一行 local commit_config = apply.commit —— 断言要看实现, 得看
+//   apply.lua; 调用点仍留在 cmd.lua。
+const applyLua = norm(fs.readFileSync(path.join(__dirname, '..', '..', 'firmware', 'svc', 'apply.lua'), 'utf8'));
+const commitFn = applyLua.match(/function M\.commit\(t\)[\s\S]+?\nend/);
+assertEq(!!commitFn, true, '能找到 commit_config 函数 (svc/apply.lua)');
+assertEq(/local commit_config = apply\.commit/.test(cmdLua), true,
+  'cmd.lua: 调用点指向 apply.commit (提交实现在 svc/apply.lua)');
 if (commitFn) {
   const body = commitFn[0].split('\n').filter(l => !/^\s*--/.test(l)).join('\n');
   // 补起 poll: in_poll_mode && !is_running → poll.start(slot)

@@ -310,11 +310,8 @@ if not did or did == "" then return did end
 return did .. "_"
 end
 
-local function get_topic()
-local did = device_id()
-if not did or did == "" then return nil end
-return string.format(cfg.PLATFORM_GET_TOPIC, did)
-end
+
+
 
 
 

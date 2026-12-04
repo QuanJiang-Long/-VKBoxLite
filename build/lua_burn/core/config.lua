@@ -77,79 +77,20 @@ M.MQTT_QOS = 1
 M.PUB_MIN_MS = 30000
 
 
+
+
+
+
+
+
+
+
 M.PLATFORM_VENDOR = "VKBoxLite"
 M.PLATFORM_MODEL = "VKBox-Lite"
-M.PLATFORM_GET_TOPIC = "/sys/thing/gw/config/get/%s"
-
-
-
-
-M.PLATFORM_REPLY_TOPIC = "/sys/thing/gw/config/reply/%s"
-
-
-
-
-
-
-
-
 M.PLATFORM_HELLO_TOPIC = "/sys/thing/gw/config/hello/%s"
-
-
-M.PLATFORM_PUB_TOPIC = "/sys/thing/node/property/post/%s"
-
-
 M.PLATFORM_INFO_TOPIC = "/sys/thing/gw/info/post/%s"
-
 M.PLATFORM_RES_TOPIC = "/sys/thing/gw/property/post/%s"
-
-
-M.PLATFORM_FPOST_TOPIC = "/sys/thing/gw/function/post/%s"
-
 M.PLATFORM_EVENT_TOPIC = "/sys/thing/gw/event/post/%s"
-M.PLATFORM_FUNC_TOPIC = "/sys/thing/gw/service/invoke/%s"
-
-
-
-
-
-
-M.PLATFORM_FUNC_NODE_TOPIC = "/sys/thing/node/service/invoke/%s"
-M.PLATFORM_PSET_TOPIC = "/sys/thing/gw/property/set/%s"
-M.PLATFORM_PGET_TOPIC = "/sys/thing/gw/property/get/%s"
-M.PULL_TIMEOUT_MS = 15000
-
-M.PULL_CONNECT_MS = 20000
-
-
-
-
-
-
-M.HELLO_RE_S = 1800
-
-
-
-M.HELLO_BACKOFF_S = { 1, 3, 9 }
-
-
-
-
-
-M.PULL_DTYPE = {
-ushort = "uint16", uint16 = "uint16",
-short = "int16", int16 = "int16",
-ulong = "uint32", uint32 = "uint32",
-long = "int32", int32 = "int32",
-float = "float32", float32 = "float32",
-double = "float64", float64 = "float64",
-}
-
-
-
-M.PULL_ORDER_OK = { abcd = true }
-
-M.PULL_PARITY = { none = 0, even = 1, odd = 2 }
 
 
 M.FRAME_CACHE = 10

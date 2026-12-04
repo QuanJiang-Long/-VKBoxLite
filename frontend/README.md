@@ -327,6 +327,24 @@ MQTT 密码以前是纯 `type="password"`，加密看不了，配错了只能猜
 
 ### 平台配置拉取
 
+> ⚠️ **本节描述的是【老平台协议】(U1~U7 / D1~D4)，已退役 —— 2026-12-04**
+>
+> 平台侧确认那套消息暂时用不了，设备侧已整段摘掉：
+> `core/config.lua` 里除手动档还在用的 4 条（hello/info/res/event）外的
+> `PLATFORM_*` 全没了，`PULL_DTYPE / PULL_ORDER_OK / PULL_PARITY`、
+> `PULL_TIMEOUT_MS / PULL_CONNECT_MS / HELLO_RE_S / HELLO_BACKOFF_S` 也没了；
+> 前端 `renderer/topics.js` 同批摘掉（只剩手动档的 U1 hello + U2 meta）。
+>
+> **现在平台档走的是 `$vkbox/v1`**：设备凭 `W:BIND` 写进 fskv 的绑定凭据
+> （bindingId/clientId/username/password/nodeKey）连平台，订
+> `$vkbox/v1/b/<bindingId>/c/<credVer>/command`，平台在这条上推 `config.apply`，
+> 设备回 `result`，上报走 `telemetry/<nodeKey>`。
+> topic 由设备按绑定凭据现拼，`R:BIND` 会把现役 topic 一起报回来
+> （前端「平台绑定」面板点「查绑定状态」就能看到）。
+> 落盘走 `svc/apply.lua` 的 `commit()`（和手动档 `W:CFG` 同一套校验/分片/重启逻辑）。
+>
+> 下面这段保留作历史对照，**不要再照着它改代码**。
+
 | 前端动作 | 指令 | 应答 | 说明 |
 |---|---|---|---|
 | 发起拉取 | `W:PULLCFG` | `RET:PULLCFG=started` | 设备向平台发 hello 并等配置下发；未连 MQTT 直接回 `RET:FAIL:PULLCFG:原因` |

@@ -217,11 +217,6 @@ local function resolve(tpl, did)
     return (tpl:gsub("{sn}", did))
 end
 
-local function fmt_const(tpl, did)
-    if not did or did == "" then return nil end
-    return string.format(tpl, did)
-end
-
 function M.profile(did)
     local c = M.load()
     if c.manual_on then
@@ -234,15 +229,16 @@ function M.profile(did)
             pub_topics = p and { p } or {},
         }
     end
-    local pub = fmt_const(cfg.PLATFORM_PUB_TOPIC, did)
+    -- 2026-12-04: 平台档的老 topic(/sys/thing/... 那套 U1~U7/D1~D4)平台侧
+    --   暂时用不了, 已从设备侧摘掉。平台档现在的收发全在
+    --   $vkbox/v1/b/<bindingId>/c/<credVer>/..., topic 由 iot/vkboxlite_link
+    --   按绑定凭据现拼 —— 那才是"生效"的那份, 前端平台页的「平台绑定」面板
+    --   会显示它。这里(自动档)没有老地址可填, 留空比报一个已经没人用的地址强。
     return {
         user = "", pass = c.auto.pass,
-        pub = pub,
-        sub = fmt_const(cfg.PLATFORM_GET_TOPIC, did),
-        -- 32-fix: 实际发送的 topic 列表. 平台档按 V3 契约拼 -{n}.
-        -- 常见 1 个子设备 (cfg.regs 只有 1 slave), 故固定 -1. sniff 档多从机
-        -- 以后扩展. publish() 里 iot.lua:267 也是这个规律
-        pub_topics = pub and { pub .. "-1" } or {},
+        pub = nil,
+        sub = nil,
+        pub_topics = {},
     }
 end
 

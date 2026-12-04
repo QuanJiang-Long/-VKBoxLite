@@ -159,6 +159,24 @@ function M.set_binding(t)
     return true
 end
 
+-- ============================================================
+-- 2. topic / 下行处理
+-- ============================================================
+
+-- topic 拼装放在 M.status() 前面 —— status 要把现役 topic 一并报给前端
+--   (老那套 /sys/thing/... 的 U1~U7/D1~D4 平台侧暂时用不了, 已摘掉;
+--    平台档的收发全在这几条 $vkbox/v1 上, 前端得看得到真值)。
+local function topics(b)
+    local ver = b.credVer or 1
+    return {
+        cmd = vkboxlite.topic(b.bindingId, ver, "command"),
+        result = vkboxlite.topic(b.bindingId, ver, "result"),
+        tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
+        request = vkboxlite.topic(b.bindingId, ver, "request"),
+    }
+end
+M.topics = topics
+
 function M.status()
     local b = M.load_binding() or {}
     return {
@@ -172,23 +190,10 @@ function M.status()
         connected = S.connected, subscribed = S.subscribed,
         tries = S.tries, last_err = S.last_err,
         rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
+        -- 现役 topic ($vkbox/v1): 前端「平台绑定」面板显示它们
+        topics = (b.bindingId ~= nil) and topics(b) or nil,
     }
 end
-
--- ============================================================
--- 2. topic / 下行处理
--- ============================================================
-
-local function topics(b)
-    local ver = b.credVer or 1
-    return {
-        cmd = vkboxlite.topic(b.bindingId, ver, "command"),
-        result = vkboxlite.topic(b.bindingId, ver, "result"),
-        tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
-        request = vkboxlite.topic(b.bindingId, ver, "request"),
-    }
-end
-M.topics = topics
 
 -- 应用一份 config.apply。on_apply 由 iot.lua 注入（落盘 + 重启轮询）
 function M.apply(b, parsed, reqId)

@@ -284,10 +284,12 @@ function renderMqttStatus() {
   setKvPre(pre, 'mqStPub', pubText, !pubTopics.length);
   setKvPre(pre, 'mqStSub', subText, !s.sub);
   // 22-fix: 手动档额外生效的 topic (U1 hello + U2 meta).
-  // 24-fix: 平台档也加 (U1/U2/U3/U5/U6/U7 + D2/D2n/D3/D4, 共 10 条;
-  //         D2 服务调用已改 service/invoke, D2n 是子设备级 {sn}-N).
-  //   走 topics.js 的 VKBoxLiteTopics.manualExtraTopics / platformExtraTopics 拼.
-  //   sniff tab 的 2 条 D2/D2n 由 renderSnStatus 拼到 snStExtraTopics (见那头).
+  // ⚠️ 2026-12-04: 平台档/sniff 档【不再有】这套老 topic 了 ——
+  //   老平台协议(U1~U7/D1~D4)平台侧暂时用不了, 已从设备侧和这里一起摘掉。
+  //   平台档的真 topic 在 $vkbox/v1, 由设备 R:BIND 报回来, 在「平台绑定」
+  //   面板里显示(见 cfg.js 的 readBind)。
+  //   sniff tab 连的是用户自己的 broker, 那些 D2/D2n 下行地址它根本不订。
+  //   走 topics.js 的 VKBoxLiteTopics.manualExtraTopics 拼。
   //   用 id 后缀 'ExtraTopics' 区分 manual tab
   //   的 mMqStExtraTopics (m- 前缀) vs platform 的 pMqStExtraTopics.
   //   注: setKvPre 会把 className 整个重置, 会冲掉 <pre> 的 .kv-pre 样式,
@@ -295,16 +297,14 @@ function renderMqttStatus() {
   if (window.VKBoxLiteTopics) {
     const did = s.device_id || s.sn || '';
     const isManualTab = pre === 'm';
-    const isPlatformTab = pre === 'p';
     let extras = [];
     let placeholder = '（无额外生效 topic）';
     if (isManualTab) {
       extras = VKBoxLiteTopics.manualExtraTopics(did);
       placeholder = '（手动档无额外生效 topic）';
-    } else if (isPlatformTab) {
-      // s.sub_list = 设备回报的真实订阅清单 → D2n 那条显示真值(…-1)
-      extras = VKBoxLiteTopics.platformExtraTopics(did, s.sub_list);
-      placeholder = '（平台档无额外生效 topic）';
+    } else {
+      // 平台档: 老 topic 已摘, 真 topic 见「平台绑定」面板
+      placeholder = '（平台档 topic 见「平台绑定」面板：$vkbox/v1）';
     }
     const txt = extras.length ? VKBoxLiteTopics.formatListAsLines(extras) : placeholder;
     const fullId = pre ? (pre + 'mqStExtraTopics'[0].toUpperCase() + 'mqStExtraTopics'.slice(1)) : 'mqStExtraTopics';
@@ -343,8 +343,9 @@ function renderMqttStatus() {
 // sniff-3 fix: 把 R:MQTT 的 stat/cfg 数据填到 sniff 面板的"状态"卡片 (snStXxx)
 //   在 renderMqtt 末尾被调用, 跟 m/p 状态卡片共享 stat 字段, 但展示形式不同:
 //     - 11 字段, 没有手动/自动档区别 (sniff 模式只看设备实际生效值)
-//     - 生效发布 = pubTopics[0] (主 topic);  其他生效 Topic = 平台档同款
-//       10 条 code 标签列表 (U1..D4, 见 platformExtraTopics)
+//     - 生效发布 = pubTopics[0] (主 topic);  其他生效 Topic = '--'
+//       (2026-12-04: 老那套 D2/D2n 下行地址随老协议一起摘掉了, sniff 档
+//        连的是用户自己的 broker, 本来就不订它们)
 //   设备没 pub_topics 字段时 (老设备), 回退到 s.pub 单条填 snStPub, snStExtraTopics='--'
 //   显示格式跟 manual 档的 mMqStXxx 一致 (kv-grid + kv + pre), 字段名也对齐
 //   (snStDevId / snStSubed / snStExtraTopics)
@@ -365,21 +366,12 @@ function renderSnStatus(s, c, pubTopics) {
   const pubValid = (pubTopics || []).filter(Boolean);
   if (pubValid.length) {
     setKv('snStPub', pubValid[0], false);
-    // 其他生效 Topic: 与平台档 (p 档) pMqStExtraTopics 完全一致 —— 10 条
-    //   U1/U2/U3/U5/U6/U7 + D2/D2n/D3/D4 code 标签列表。
-    //   （原 pubTopics[1..] 多余从机上报位并入去: 主 -1 已在"生效发布"行,
-    //     单从机时本为空; 现场按 p 档同一版式核对订阅关系）
-    //   s.sub_list = 设备回报的真实订阅清单 → D2n 那条显示真值(…-1),
-    //   不再显示模板(…-N); 老固件没这个字段就退回模板
-    const did = s.device_id || s.sn || '';
-    const extras = (window.VKBoxLiteTopics && did)
-      ? VKBoxLiteTopics.formatListAsLines(VKBoxLiteTopics.platformExtraTopics(did, s.sub_list))
-      : '';
-    // 不能走 setKv: 它会把 className 整个重置, 冲掉 <pre> 的 .kv-pre
-    // 绿色样式 (m/p 档 mMqSt/pMqStExtraTopics 同款坑, 直接拿 el 操作)
+    // 其他生效 Topic: ⚠️ 2026-12-04 老那套 D2/D2n 下行地址已摘 ——
+    //   sniff 档连的是用户自己的 broker, 平台档的 topic 在 $vkbox/v1,
+    //   两边都不订 /sys/thing/.../service/invoke。这里如实留空。
     if (el.snStExtraTopics) {
-      el.snStExtraTopics.textContent = extras || '--';
-      el.snStExtraTopics.className = extras ? 'kv-pre' : 'kv-pre bad';
+      el.snStExtraTopics.textContent = '--';
+      el.snStExtraTopics.className = 'kv-pre bad';
     }
   } else {
     setKv('snStPub', '--', true);

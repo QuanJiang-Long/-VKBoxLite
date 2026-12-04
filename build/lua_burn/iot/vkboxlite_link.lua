@@ -159,21 +159,8 @@ M.kick()   -- 换绑必须重建连接
 return true
 end
 
-function M.status()
-local b = M.load_binding() or {}
-return {
-paired = (b.bindingId ~= nil),
-bindingId = b.bindingId, clientId = b.clientId,
-nodeKey = b.nodeKey, nodeSn = b.nodeSn,
-host = b.host, port = b.port, ssl = b.ssl,
-credVer = tonumber(b.credVer) or 1,
-revision = tonumber(b.revision) or 0,
-appliedVersion = tonumber(b.appliedVersion) or 0,
-connected = S.connected, subscribed = S.subscribed,
-tries = S.tries, last_err = S.last_err,
-rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
-}
-end
+
+
 
 
 
@@ -189,6 +176,24 @@ request = vkboxlite.topic(b.bindingId, ver, "request"),
 }
 end
 M.topics = topics
+
+function M.status()
+local b = M.load_binding() or {}
+return {
+paired = (b.bindingId ~= nil),
+bindingId = b.bindingId, clientId = b.clientId,
+nodeKey = b.nodeKey, nodeSn = b.nodeSn,
+host = b.host, port = b.port, ssl = b.ssl,
+credVer = tonumber(b.credVer) or 1,
+revision = tonumber(b.revision) or 0,
+appliedVersion = tonumber(b.appliedVersion) or 0,
+connected = S.connected, subscribed = S.subscribed,
+tries = S.tries, last_err = S.last_err,
+rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
+
+topics = (b.bindingId ~= nil) and topics(b) or nil,
+}
+end
 
 
 function M.apply(b, parsed, reqId)

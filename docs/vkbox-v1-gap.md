@@ -562,6 +562,36 @@ pull_status / pulling / hello / reply_config / set_manual`（main / ctrl / cmd �
 MQTT 连接/订阅（只订用户自己的 `sub_topic`）、`build_items` 的别名映射。
 U4 的 ack 过滤只对 sniff 生效，manual 不受影响。
 
+#### 2026-12-04：老平台消息集(U1~U7 / D1~D4)的常量也摘了
+
+平台侧确认「以前那个 U1~U7 和 D1~D4 暂时用不了」。那批**消息本体**
+（hello / config-get / service-invoke / property-set / property-get /
+U4~U7 的上行）上一轮已经从 `iot.lua` 删干净了；这一轮把**剩下的常量与
+显示表**也摘掉，免得"代码没了、常量还在"，下次谁照着常量又写一遍。
+
+设备侧 `firmware/core/config.lua` 删掉：
+
+| 删掉的常量 | 为什么能删 |
+|---|---|
+| `PLATFORM_GET_TOPIC` / `PLATFORM_REPLY_TOPIC` / `PLATFORM_PUB_TOPIC` / `PLATFORM_FPOST_TOPIC` / `PLATFORM_FUNC_TOPIC` / `PLATFORM_FUNC_NODE_TOPIC` / `PLATFORM_PSET_TOPIC` / `PLATFORM_PGET_TOPIC` | 老协议专用，全仓库零引用（D1/D2/D3/D4 的下行 + U4/U6/U7 的上行） |
+| `PULL_DTYPE` / `PULL_ORDER_OK` / `PULL_PARITY` | 老 `dataType`/字节序/parity 映射；现役的那份在 `iot/vkboxlite.lua`（`DT2MB` / `MB2DT` / `PARITY`） |
+| `PULL_TIMEOUT_MS` / `PULL_CONNECT_MS` | 老拉取状态机的两个超时 |
+| `HELLO_RE_S` / `HELLO_BACKOFF_S` | 老 U1 hello 的重发节奏 |
+
+**保留**（手动档还在用，和 platform 不是同一套逻辑）：`PLATFORM_VENDOR` /
+`PLATFORM_MODEL` / `PLATFORM_HELLO_TOPIC` / `PLATFORM_INFO_TOPIC` /
+`PLATFORM_RES_TOPIC` / `PLATFORM_EVENT_TOPIC`。
+
+前端同批摘掉：`renderer/topics.js` 只剩手动档的 `PLATFORM_HELLO_TOPIC` +
+`PLATFORM_INFO_TOPIC`；`platformExtraTopics()`（10 条老 topic）与
+`sniffExtraTopics()`（D2/D2n）**整个函数删掉** —— 留着前端就会继续显示
+一堆平台根本不听的地址。平台档的真 topic 改为由设备 `R:BIND` 报回
+（`topics = {cmd,result,tele,request}`），前端「平台绑定」面板显示。
+
+设备侧 `iot/mqttcfg.lua` 的 `profile()` 自动档分支不再编老地址
+（`pub/sub = nil`、`pub_topics = {}`）—— 原来它返回的是
+`/sys/thing/node/property/post/{sn}-1`，平台档根本不订那条。
+
 #### 量到的省了多少（仿真器 64 位，dev 快照）
 
 | 口径 | 删之前 | 删之后 | 差 |
@@ -740,8 +770,44 @@ node tools\pair_probe.js --sn VL20261012001 --pair-only
 | **platform 档空槽时不提前加载 `bus/poll`** | 少 17KB 常驻；以前提前背它，最大连续块从 6K 压到 3K，正好是 mqtt.create 失败的那一刀 |
 | **`R:MEM` 的最大块探测每档探完立刻回收** | 以前那串 1K~16K 一直活着，量的是"我自己占着"的假数字，函数返回后还留一堆空洞 —— 现场表现是"查一次内存，设备反而更容易崩" |
 
-### 14.4 验收工具（都能自动化）
+### 14.5 2026-12-04 下午：60 点落盘还是 OOM，根因是**落盘那一刻现拉 69KB 命令层**
 
+烧 `2026-12-04-vkbox-v2`（HEAD `60b3960`）后的真机读数（platform 档、
+连上平台、`R:MEM`）：
+
+```
+RET:MEM=mode:platform lua:221K lua:280376/307192 sys:97/198K max:6144 fail:8192
+```
+
+- 池 **307192**，已用 **280376**，空闲只有 **26816**
+- **最大连续块 6144**（比上一版还小）
+- `W:APPLYTEST=60` → `RET:FAIL:handler error:not enough memory for buffer allocation`
+  （连 11KB 的报文都拼不出来；日志里 `E/mem ... alloc 1024`）
+
+#### 根因不是"总量不够"，是**峰值那一刻多了一个 69KB 的模块**
+
+`iot.on_apply` 落盘那一步是 `pcall(require "svc/cmd")` 再取 `commit_config`
+—— **在最缺内存的一秒，现拉 69KB 的命令层进来**。60 点落盘本身要
+11KB 报文 + 12KB 点表 + 5KB JSON（≈28KB 连续），加上这 69KB 必死。
+
+#### 三处改动
+
+| 改动 | 说明 |
+|---|---|
+| **新建 `firmware/svc/apply.lua`** | 「归一化 → 落盘 → 重启轮询 → 平台回报」整条从 `svc/cmd.lua` 原样搬出来（连同 trc 采样和 `bus/poll` 的惰性加载）。`cmd.lua` 仍然 `require` 它（W:CFG / W:CFINISH 走同一条路，**绝不另写一份**）；`iot.on_apply` 直接 `require "svc/apply"`，只多几 KB |
+| **`svc/cmd` 改成按需加载** | `main.lua` 不再开机就 require 它；第一条控制台指令到达时才加载（`load_cmd()`）。现场没人接控制台 → 命令层一次都不加载。`R:BOOT` / `W:APPLYTEST` 留在加载器里就地应答 |
+| **`cmd.lua` 不再覆盖 `_G.vcom_handle`** | 覆盖了 main 的加载器就是死循环：首次加载 cmd 时钩子被换成 `M.handle`，而 `init()` 还没跑，第一条指令撞空表 |
+
+**为什么 `W:APPLYTEST` 要留在加载器里**：它要验的正是"现场没人接控制台
+时"平台下发放不放得下。走 `svc/cmd` 就会先压 69KB 进来，测出来必然偏悲观
+甚至假失败。
+
+**这一版的代价**（要记住）：platform 档下命令层只剩 ~96KB 空闲，而加载
+`svc/cmd`（44KB 源码）本身要一次申请大块 —— **能不能加载成功要真机验**
+（`R:STAT` 一条就够，验完就知道）。若加载不了，就得把命令层再拆细
+（把 `W:CFG`/`W:CBEGIN`…/`reg_debug_cmds` 做成惰性 `svc/cmd_extra.lua`）。
+
+### 14.6 验收工具（都能自动化）
 | 工具 | 干什么 |
 |---|---|
 | `tools/port_probe.js` | 扫串口 + 发一条指令看回包（控制台是 **COM4**） |

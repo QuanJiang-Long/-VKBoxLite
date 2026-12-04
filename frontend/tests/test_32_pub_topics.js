@@ -6,7 +6,8 @@
 // 修改:
 //   设备 lua/iot/mqttcfg.lua:
 //     profile() 手动档返回: pub_topics = { resolved_pub_topic }
-//     profile() 平台档返回: pub_topics = { base .. "-1" }
+//     profile() 平台档返回: {} —— 老协议 topic 已摘(2026-12-04), 平台档的
+//       真 topic 在 $vkbox/v1, 由 iot/vkboxlite_link 拼, 不走这里
 //   设备 lua/iot/iot.lua:
 //     M.status() 返回: pub_topics = prof and prof.pub_topics
 //   前端 frontend/renderer/mqtt.js:
@@ -29,9 +30,14 @@ const appJs   = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'app.js')
 assertEq(/if c\.manual_on then[\s\S]*?pub_topics\s*=\s*p\s+and\s+\{\s*p\s*\}\s+or\s+\{\s*\}/.test(mqttcfg),
   true, 'mqttcfg.lua 手动档 profile() 返回 pub_topics');
 
-// 测 2: 平台档返回 pub_topics (单元素 list, 带 -1)
-assertEq(/return\s*\{[\s\S]*?user\s*=\s*"",\s*pass\s*=\s*c\.auto\.pass,[\s\S]*?pub_topics\s*=\s*pub\s+and\s+\{\s*pub\s*\.\.\s*"-1"\s*\}\s+or\s+\{\s*\}/.test(mqttcfg),
-  true, 'mqttcfg.lua 平台档 profile() 返回 pub_topics 带 -1 后缀');
+// 测 2: 平台档【没有】老 topic 了 —— 返回空列表
+// ⚠️ 2026-12-04: 老平台那套(U1~U7/D1~D4)的 /sys/thing/... topic 平台侧
+//   暂时用不了, 已从设备侧摘掉; 平台档现在的收发全在 $vkbox/v1
+//   (topic 由 iot/vkboxlite_link 按绑定凭据现拼, 前端平台页的「平台绑定」
+//   面板显示它)。所以 profile() 的平台档不再编一个 -1 后缀的老地址出来 ——
+//   编出来也是错的(平台根本不听那条)。
+assertEq(/return\s*\{[\s\S]*?user\s*=\s*"",\s*pass\s*=\s*c\.auto\.pass,[\s\S]*?pub\s*=\s*nil,[\s\S]*?sub\s*=\s*nil,[\s\S]*?pub_topics\s*=\s*\{\s*\}/.test(mqttcfg),
+  true, 'mqttcfg.lua 平台档 profile() 不再返回老 topic (老协议已摘)');
 
 // 测 3: 32-fix 注释存在
 assertEq(mqttcfg.indexOf('32-fix') >= 0, true, 'mqttcfg.lua 含 32-fix 注释');
