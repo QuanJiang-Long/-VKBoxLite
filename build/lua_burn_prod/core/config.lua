@@ -2,6 +2,14 @@ local M = {}
 
 
 M.BAUD = 9600
+
+
+
+
+
+
+M.MBUS_UART_ID = 1
+M.MBUS_DE_PIN = 8
 M.DATABITS = 8
 M.STOPBITS = 1
 M.PARITY = 0

@@ -530,17 +530,40 @@ ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn,
 table.concat(props, ","), nodeSn, slave, nodeSn)
 end
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 function M.self_test(n)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
-if not S.cli or not S.connected then return false, "not connected" end
 local t = topics(b)
 local body, err = M.build_self_test(b, n)
 if not body then return false, tostring(err) end
-local ok = publish(S.cli, t.cmd, body)
-if not ok then return false, "publish failed" end
-return true, string.format("sent %s points to %s (%dB)",
-tostring(tonumber(n) or 60), t.cmd, #body)
+if S.cli then
+destroy()
+collectgarbage("collect")
+end
+
+local ot, op, action = M.on_frame(t.cmd, body)
+
+
+if action ~= "apply" and action ~= "dup" then
+return false, "on_frame 没受理: " .. tostring(action)
+end
+return true, string.format("%s points, %dB, action=%s",
+tostring(tonumber(n) or 60), #body, tostring(action))
 end
 
 function M.publish_telemetry(items, nodeKey)

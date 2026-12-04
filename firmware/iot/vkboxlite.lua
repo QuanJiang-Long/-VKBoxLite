@@ -474,6 +474,28 @@ end
 -- 内容版本号: 行表的稳定哈希 (不依赖 crypto, 设备上没有)
 -- 只用于 config.report / node.register 的 revision 字段, 碰撞概率不重要
 -- 注: 不用 ~ (Lua 5.1 没有位运算), 用乘加取模, 5.1/5.3 都能跑
+--
+-- ⚠️ 2026-12-04 真机: 这个函数在 32 位设备上【必然抛错】。
+--   Air780EP 是 32 位, LUA_INTEGER 是 int32 —— 2166136261 和 4294967291
+--   都放不下整数常量, 于是这段运算全程走 double; 而 double 的 %
+--   (a - floor(a/b)*b) 会带出小数尾巴, string.format("%08x", 带小数的数)
+--   直接报 "number has no integer representation"。
+--   现场症状: platform 档的 node.register 一直发不出去, 日志里每秒一行
+--   "platform tick error: bad argument #2 to '?'"。
+--   所以: 自己转十六进制, 一点不依赖 %x 对浮点的处理。
+local HEXD = "0123456789abcdef"
+
+local function to_hex8(n)
+    n = math.floor(n) % 4294967296
+    local s = ""
+    for _ = 1, 8 do
+        local d = n % 16
+        s = string.sub(HEXD, d + 1, d + 1) .. s
+        n = math.floor(n / 16)
+    end
+    return s
+end
+
 function M.revision(rows)
     local h = 2166136261
     for i = 1, #rows do
@@ -483,7 +505,7 @@ function M.revision(rows)
             h = (h * 131 + byte(s, j)) % 4294967291
         end
     end
-    return format("%08x", h)
+    return to_hex8(h)
 end
 
 return M

@@ -1,10 +1,12 @@
 local util = require "util"
+local config = require "core/config"
 local uart = util.try("uart")
 
 local M = {}
 
-M.UART_ID = 1
-M.DE_PIN = 8
+
+M.UART_ID = config.MBUS_UART_ID
+M.DE_PIN = config.MBUS_DE_PIN
 
 local CRC_TABLE = {}
 do

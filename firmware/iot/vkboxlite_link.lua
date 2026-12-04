@@ -530,17 +530,40 @@ function M.build_self_test(b, n)
         table.concat(props, ","), nodeSn, slave, nodeSn)
 end
 
+-- 自检: 造一份 config.apply, 走【本机解析 + 落盘 + 回执】那条路
+--
+-- 为什么不能靠 broker 绕一圈(发到自己的 .../command, 等 broker 送回来):
+--   新凭证的 ACL 只放行【平台 -> 设备】那个方向, 设备往 .../command 发会被
+--   broker 直接拒(实测: 发完连接就被顶掉, rx 一直是 0)。
+--   所以这里【直接调 on_frame】: 解析 -> 落盘 -> 起轮询 -> 回执这段
+--   一个字不少, 只是省掉了 broker 这一段(那段是 broker 的活, 不是设备的)。
+--
+-- ⚠️ 顺带把 60 点落盘那个内存峰值也量了(真机上最危险的一步)。
+--
+-- 与真链路对齐: run_once 收到 config.apply 时先 destroy(client) + 回收, 再
+-- on_frame(见 run_once 的 is_apply 分支)。这里照做 —— 否则自检会比真路径
+-- 少 ~15KB 余量, 测出来的结论偏悲观。
+-- 报文在拆 client 之前就拼好: 真路径里报文到达时 client 还活着, 11KB 必须
+-- 当场放下, 这一步不能省。
 function M.self_test(n)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
-    if not S.cli or not S.connected then return false, "not connected" end
     local t = topics(b)
     local body, err = M.build_self_test(b, n)
     if not body then return false, tostring(err) end
-    local ok = publish(S.cli, t.cmd, body)
-    if not ok then return false, "publish failed" end
-    return true, string.format("sent %s points to %s (%dB)",
-        tostring(tonumber(n) or 60), t.cmd, #body)
+    if S.cli then
+        destroy()
+        collectgarbage("collect")
+    end
+    -- on_frame 返回 (result_topic, result_payload, action)
+    local ot, op, action = M.on_frame(t.cmd, body)
+    -- 自检的回执不发给平台: requestId 是造的, 发出去只会让平台侧的
+    -- config-sync 记一笔对不上的回执。落盘结果靠重连后的 config.report 体现
+    if action ~= "apply" and action ~= "dup" then
+        return false, "on_frame 没受理: " .. tostring(action)
+    end
+    return true, string.format("%s points, %dB, action=%s",
+        tostring(tonumber(n) or 60), #body, tostring(action))
 end
 
 function M.publish_telemetry(items, nodeKey)

@@ -474,6 +474,28 @@ end
 
 
 
+
+
+
+
+
+
+
+
+
+local HEXD = "0123456789abcdef"
+
+local function to_hex8(n)
+n = math.floor(n) % 4294967296
+local s = ""
+for _ = 1, 8 do
+local d = n % 16
+s = string.sub(HEXD, d + 1, d + 1) .. s
+n = math.floor(n / 16)
+end
+return s
+end
+
 function M.revision(rows)
 local h = 2166136261
 for i = 1, #rows do
@@ -483,7 +505,7 @@ for j = 1, #s do
 h = (h * 131 + byte(s, j)) % 4294967291
 end
 end
-return format("%08x", h)
+return to_hex8(h)
 end
 
 return M

@@ -7,7 +7,7 @@ main.lua - 启动编排
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-03-vkbox-v1"
+BUILD_ID = "2026-12-04-vkbox-v2"
 -- 发布版开关: true=发布, false=开发。改 lua/_build_flag.lua 即可切版本。
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -46,7 +46,10 @@ end
 local util = require "util"
 local sys = util.get("sys")
 local log = util.log()
-local mbus = require "bus/mbus"
+-- ⚠️ 2026-12-04: 这里原来 require "bus/mbus" 只为了一个 DE_PIN 常量,
+--   却让 platform/manual 档开机就白背 12KB(CRC 表 + Modbus 编解码)。
+--   bus/poll、bus/mon 自己会 require, 所以这里改拿 core/config 的常量。
+local config = require "core/config"
 
 -- V2 日志优化 (2026-11-06): 单行化 + 耗时 + 堆 + R:BOOT 快照
 local _t0 = os.clock()
@@ -109,7 +112,7 @@ end
 
 -- stage 3: 协议/数据/配置
 local ok, collector = pcall(require, "data/collector")
-collector = mod("data+cfg", ok, collector, "maxregs=" .. (cfg and cfg.MAX_REGS or "?"))
+collector = mod("data+cfg", ok, collector, "maxregs=" .. (config.MAX_REGS or "?"))
 local ok, cfgstore = pcall(require, "cfg")
 cfgstore = mod("cfg", ok, cfgstore, nil)
 
@@ -123,8 +126,8 @@ local ok, ctrl = pcall(require, "bus/ctrl")
 ctrl = mod("485 ctrl", ok, ctrl, nil)
 local gpio = util.try("gpio")
 if gpio then
-    pcall(gpio.setup, mbus.DE_PIN, 0)
-    pcall(gpio.set, mbus.DE_PIN, 0)
+    pcall(gpio.setup, config.MBUS_DE_PIN, 0)
+    pcall(gpio.set, config.MBUS_DE_PIN, 0)
 end
 if ctrl then
     local sysc = cfgstore and cfgstore.load_sys()
@@ -191,7 +194,7 @@ local function boot_report()
             log.info("boot", string.format("bus  uart1 %d %d%s%d de=%d slave=%d poll=%dms timeout=%dms",
                 poll.baud or 9600, poll.databits or 8,
                 ({[0]="N",[1]="E",[2]="O"})[poll.parity or 0] or "N", poll.stopbits or 1,
-                mbus.DE_PIN, poll.slave or 1, poll.interval_ms or 5000, poll.timeout_ms or 500))
+                config.MBUS_DE_PIN, poll.slave or 1, poll.interval_ms or 5000, poll.timeout_ms or 500))
         end
     end
     if mobile then

@@ -2,6 +2,14 @@ local M = {}
 
 -- 485 串口
 M.BAUD = 9600
+-- RS485 硬件常量(UART id / DE 引脚)
+--   原先只写在 bus/mbus.lua 里, main.lua 为了拿一个 DE_PIN 就在开机
+--   require 整个 bus/mbus(CRC 表 + 编解码, 约 12KB 堆)。platform/manual
+--   档从头到尾不直接调 mbus(只有 bus/poll、bus/mon 用), 白背 12KB 正是
+--   60 点配置落不下来时最缺的连续块。常量搬到 core/config 后,
+--   mbus 只在真正起轮询/嗅探时才被 require。
+M.MBUS_UART_ID = 1
+M.MBUS_DE_PIN = 8
 M.DATABITS = 8
 M.STOPBITS = 1
 M.PARITY = 0
