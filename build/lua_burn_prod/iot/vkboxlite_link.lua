@@ -29,6 +29,72 @@ local log = util.log()
 local M = {}
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+local RESERVE_N = 20480
+local reserve, reserve_n = nil, 0
+
+local function reserve_take(n)
+if reserve then return true, reserve_n end
+n = tonumber(n) or RESERVE_N
+local ok, s = pcall(string.rep, "R", n)
+if ok and type(s) == "string" and #s == n then
+reserve, reserve_n = s, n
+return true, n
+end
+return false, 0
+end
+
+local function reserve_release()
+if not reserve then return false end
+reserve, reserve_n = nil, 0
+collectgarbage("collect")
+return true
+end
+
+
+
+do
+local ok, n = reserve_take(RESERVE_N)
+if ok then
+log.info("vkboxlite", "预留块", n, "B 已占(下行报文进不来时的落点)")
+end
+end
+
+
+function M.reserve_cmd(n)
+n = tonumber(n) or 0
+local what
+if n <= 0 then
+what = reserve_release() and "released" or "none"
+else
+local ok, got = reserve_take(n)
+what = ok and ("taken:" .. tostring(got)) or "failed"
+end
+local st = { "held=" .. tostring(reserve_n) }
+local rtos = util.try("rtos")
+if rtos then
+local ok, total, used = pcall(rtos.meminfo, "lua")
+if ok and type(total) == "number" then
+st[#st + 1] = string.format("lua:%d/%d", used, total)
+end
+end
+return "RET:RESERVE=" .. what .. " " .. table.concat(st, " ")
+end
+
+
 local D = {}
 function M._set_deps(t)
 for k, v in pairs(t or {}) do D[k] = v end
@@ -422,6 +488,11 @@ end
 elseif S.need_report and S.cli then
 publish(S.cli, t.request, M.report_frame(b))
 S.need_report = false
+else
+
+
+
+reserve_release()
 end
 if sys then sys.wait(100) end
 end

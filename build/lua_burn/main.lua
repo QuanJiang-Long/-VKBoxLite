@@ -7,7 +7,7 @@
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-04-vkbox-v3"
+BUILD_ID = "2026-12-04-vkbox-v4"
 
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -317,6 +317,18 @@ or ("RET:FAIL:APPLYTEST:" .. tostring(err))
 end
 console_write(text)
 return true
+end
+
+
+if line == "R:MEM" or line:match("^W:RESERVE=") then
+local okp, probe = pcall(require, "svc/probe")
+if okp and probe then
+local handled, text = probe.handle(line)
+if handled then
+console_write(text)
+return true
+end
+end
 end
 local c = load_cmd()
 if not c then return false end

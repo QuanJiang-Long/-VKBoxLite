@@ -210,6 +210,17 @@ function M.switch_mode(mode, from_boot)
         if mode == "manual" then
             have_cfg, why = cfgstore and cfgstore.has_poll_cfg and cfgstore.has_poll_cfg()
         elseif mode == "platform" then
+            -- ⚠️ 2026-12-04: platform 档【提前加载 bus/poll 模块】(只加载, 不起轮询)。
+            --   为什么又要提前加载(2026-12-03 那次说的是"别提前加载", 前提变了):
+            --     那时命令层常驻, 池子只剩 3K 连续块, mqtt.create 直接申请失败。
+            --     现在命令层改成按需加载(svc/cmd 不再开机常驻), 池子空得多。
+            --   真正的原因是【落盘那一刻】: 平台下发的 60 点报文 11KB, 落盘那
+            --     一秒里池子里已经没有空间再编译一个 17KB 的模块(poll+mbus 的
+            --     源码串 + 字节码要连续 30KB+), 实测连 10.3KB 的报文都申请不到
+            --     ("E/mem ... alloc 10308")。开机时池子干净, 这时候加载只是把
+            --     峰值从"落盘那一刻"挪到"开机那一刻" —— 源码串加载完就还掉,
+            --     变成一块可复用的连续空间, 常驻并没有多占多少。
+            if not pm then pm = pollmod(true) end
             have_cfg, why = cfgstore and cfgstore.has_pull_cfg and cfgstore.has_pull_cfg()
         end
         if have_cfg then

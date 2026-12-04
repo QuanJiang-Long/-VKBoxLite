@@ -210,6 +210,17 @@ local have_cfg, why = true, nil
 if mode == "manual" then
 have_cfg, why = cfgstore and cfgstore.has_poll_cfg and cfgstore.has_poll_cfg()
 elseif mode == "platform" then
+
+
+
+
+
+
+
+
+
+
+if not pm then pm = pollmod(true) end
 have_cfg, why = cfgstore and cfgstore.has_pull_cfg and cfgstore.has_pull_cfg()
 end
 if have_cfg then

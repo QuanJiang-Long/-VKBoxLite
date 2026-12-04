@@ -28,6 +28,72 @@ local vkboxlite = require "iot/vkboxlite"
 local log = util.log()
 local M = {}
 
+-- ============================================================
+-- 预留块(downlink reserve) —— 平台下发的 11KB 报文进不来的解法
+-- ============================================================
+-- 背景(真机 2026-12-04, platform 档):
+--   池 307192, 已用 261256, 空闲 45936 —— 但 11KB 的 config.apply 报文
+--   申请不到: "E/mem memory allocation failed total 307192, used 261256,
+--   alloc 10308"。因为 LuatOS 的分配器【不合并相邻空闲块】: 空闲的 46KB
+--   全是碎块, 最大的一块不到 10KB。
+-- 办法: 开机时(池子还干净, 能拿到连续大块)先【占住】一块空间, 需要时放掉 ——
+--   放掉之后, 池里就有了一块确定的大空间, 报文进得来。
+--   放着不管就一直被占着, 别的分配也拿不到, 所以要挑时机放。
+-- 什么时候放: 连上平台、且【没有正在处理的下行】时(run_once 的空闲分支)。
+--   为什么不能"收到之前才放": 下行是平台随时推的(用户在网页上点"下发配置"),
+--   没有"之前"可言 —— 所以连上之后就该把空间备好。
+-- 放掉之后不再占回来: 占了它就又没了, 而下行随时会来。
+local RESERVE_N = 20480
+local reserve, reserve_n = nil, 0
+
+local function reserve_take(n)
+    if reserve then return true, reserve_n end
+    n = tonumber(n) or RESERVE_N
+    local ok, s = pcall(string.rep, "R", n)
+    if ok and type(s) == "string" and #s == n then
+        reserve, reserve_n = s, n
+        return true, n
+    end
+    return false, 0
+end
+
+local function reserve_release()
+    if not reserve then return false end
+    reserve, reserve_n = nil, 0
+    collectgarbage("collect")
+    return true
+end
+
+-- 开机就占: platform 档启动时池子最干净(126K 已用), 这时候最容易拿到
+--   一块 20KB 的连续空间。占不住就算了(不致命, 只是没有备用的落点)。
+do
+    local ok, n = reserve_take(RESERVE_N)
+    if ok then
+        log.info("vkboxlite", "预留块", n, "B 已占(下行报文进不来时的落点)")
+    end
+end
+
+-- 实验/现场用: W:RESERVE=<n> (0 = 放掉)
+function M.reserve_cmd(n)
+    n = tonumber(n) or 0
+    local what
+    if n <= 0 then
+        what = reserve_release() and "released" or "none"
+    else
+        local ok, got = reserve_take(n)
+        what = ok and ("taken:" .. tostring(got)) or "failed"
+    end
+    local st = { "held=" .. tostring(reserve_n) }
+    local rtos = util.try("rtos")
+    if rtos then
+        local ok, total, used = pcall(rtos.meminfo, "lua")
+        if ok and type(total) == "number" then
+            st[#st + 1] = string.format("lua:%d/%d", used, total)
+        end
+    end
+    return "RET:RESERVE=" .. what .. " " .. table.concat(st, " ")
+end
+
 -- 依赖（单测可注入；设备上走 util.try）
 local D = {}
 function M._set_deps(t)
@@ -422,6 +488,11 @@ local function run_once(b)
         elseif S.need_report and S.cli then
             publish(S.cli, t.request, M.report_frame(b))
             S.need_report = false
+        else
+            -- 空闲: 把预留块放掉 —— 平台随时可能推 config.apply, 那 11KB
+            --   报文要有一块确定的大空间进得来(见上面"预留块"那段)。
+            --   放掉之后不占回来: 下行随时会来, 占了它就又没了。
+            reserve_release()
         end
         if sys then sys.wait(100) end
     end
