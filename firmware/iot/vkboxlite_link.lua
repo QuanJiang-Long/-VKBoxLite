@@ -487,6 +487,62 @@ function M.publish_raw(topic, payload)
     return publish(S.cli, topic, payload)
 end
 
+-- ============================================================
+-- 自检: 造一份 config.apply 发给【自己的】command topic
+-- ============================================================
+-- 为什么需要: 平台那头还没给这台设备配点表/触发下发时, 设备侧的
+--   "收到 config.apply -> 落盘 -> 回执" 这条链没法验。
+-- 而 broker 会把消息送回本机(本机订着 .../command), 于是这一发
+--   走的是跟平台下发【完全一样】的路径: 解析 -> 落盘 -> 起轮询 -> 回执。
+-- 顺带把 60 点落盘那个内存峰值也一起量了(真机上这是最危险的一步)。
+--
+-- ⚠️ PC 侧代替不了这件事: 新凭证的 ACL 认死 clientId, 别的 clientId
+--   连上去直接 CONNACK rc=5; 用设备的 clientId 去发, 消息要么被
+--   broker 当场投给 PC(设备拿不到), 要么因为没有订阅者被丢掉
+--   (MQTT 3.1.1: 会话在线且无匹配订阅 -> 消息直接丢, 不排队)。
+-- 造一份 n 点的 config.apply(纯函数, 不碰网络 —— 单测直接拿它去 parse)
+function M.build_self_test(b, n)
+    n = tonumber(n) or 60
+    if n < 1 or n > 128 then return nil, "bad count" end
+    local slave = tonumber(b.slave) or 1
+    local nodeSn = tostring(b.nodeSn or (b.nodeKey or "node"))
+    -- n 条 property: A1..A60, 地址 0..59, uint16(跟平台下发那份真报文同形)
+    local props = {}
+    for i = 1, n do
+        props[#props + 1] = string.format(
+            '{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
+            .. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
+            i, i, slave, i - 1)
+    end
+    local ts = now()
+    return string.format(
+        '{"protocolVersion":1,"requestId":"rq-selftest-%d","bindingId":"%s","credentialVersion":%d,'
+        .. '"operation":"config.apply","issuedAt":%d,"expiresAt":%d,"payload":{'
+        .. '"targetVersion":1,"baseRevision":0,"scope":["node:%s"],"takeover":true,'
+        .. '"configSnapshot":{"targeted":true,'
+        .. '"tsl":{"name":"ts_point","properties":[%s]},'
+        .. '"commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,'
+        .. '"param":{"name":"/dev/ttyS1","portName":"/dev/ttyS1","baudRate":9600,"dataBits":8,'
+        .. '"stopBits":1,"parity":"N"}}],'
+        .. '"devices":[{"name":"%s","protocol":"modbus","comm":"rtu__dev_ttyS1","addr":"%d",'
+        .. '"tslName":"ts_point_%s"}]}}}',
+        ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn,
+        table.concat(props, ","), nodeSn, slave, nodeSn)
+end
+
+function M.self_test(n)
+    local b = M.load_binding()
+    if not b or not b.bindingId then return false, "unbound" end
+    if not S.cli or not S.connected then return false, "not connected" end
+    local t = topics(b)
+    local body, err = M.build_self_test(b, n)
+    if not body then return false, tostring(err) end
+    local ok = publish(S.cli, t.cmd, body)
+    if not ok then return false, "publish failed" end
+    return true, string.format("sent %s points to %s (%dB)",
+        tostring(tonumber(n) or 60), t.cmd, #body)
+end
+
 function M.publish_telemetry(items, nodeKey)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end

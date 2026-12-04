@@ -1530,6 +1530,20 @@ reply_json("RET:BIND=", jencode(lk.status()))
 end)
 
 
+
+
+
+
+M.reg("W:APPLYTEST", function(arg)
+local n = tonumber(trim(arg)) or 60
+local okm, lk = pcall(require, "iot/vkboxlite_link")
+if not okm or not lk then return M.reply("RET:FAIL:APPLYTEST:no module") end
+local ok, err = lk.self_test(n)
+if not ok then return M.reply("RET:FAIL:APPLYTEST:" .. tostring(err)) end
+M.reply("RET:APPLYTEST=OK;" .. tostring(err))
+end)
+
+
 M.reg("W:MQTTRC", function()
 if not iot then return M.reply("RET:FAIL:MQTTRC:no iot") end
 iot.kick()

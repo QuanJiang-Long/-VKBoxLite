@@ -487,6 +487,62 @@ if not S.cli or not S.connected then return false, "not connected" end
 return publish(S.cli, topic, payload)
 end
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function M.build_self_test(b, n)
+n = tonumber(n) or 60
+if n < 1 or n > 128 then return nil, "bad count" end
+local slave = tonumber(b.slave) or 1
+local nodeSn = tostring(b.nodeSn or (b.nodeKey or "node"))
+
+local props = {}
+for i = 1, n do
+props[#props + 1] = string.format(
+'{"id":"A%d","name":"A%d","dataType":"integer","isReadonly":true,"unit":"","decimals":0,'
+.. '"modbus":{"slave":%d,"address":%d,"quantity":1,"functionCode":3,"dataType":"ushort"}}',
+i, i, slave, i - 1)
+end
+local ts = now()
+return string.format(
+'{"protocolVersion":1,"requestId":"rq-selftest-%d","bindingId":"%s","credentialVersion":%d,'
+.. '"operation":"config.apply","issuedAt":%d,"expiresAt":%d,"payload":{'
+.. '"targetVersion":1,"baseRevision":0,"scope":["node:%s"],"takeover":true,'
+.. '"configSnapshot":{"targeted":true,'
+.. '"tsl":{"name":"ts_point","properties":[%s]},'
+.. '"commInterfaces":[{"name":"rtu__dev_ttyS1","type":"mbRTUClient","enable":true,'
+.. '"param":{"name":"/dev/ttyS1","portName":"/dev/ttyS1","baudRate":9600,"dataBits":8,'
+.. '"stopBits":1,"parity":"N"}}],'
+.. '"devices":[{"name":"%s","protocol":"modbus","comm":"rtu__dev_ttyS1","addr":"%d",'
+.. '"tslName":"ts_point_%s"}]}}}',
+ts, b.bindingId, b.credVer or 1, ts, ts + 300, nodeSn,
+table.concat(props, ","), nodeSn, slave, nodeSn)
+end
+
+function M.self_test(n)
+local b = M.load_binding()
+if not b or not b.bindingId then return false, "unbound" end
+if not S.cli or not S.connected then return false, "not connected" end
+local t = topics(b)
+local body, err = M.build_self_test(b, n)
+if not body then return false, tostring(err) end
+local ok = publish(S.cli, t.cmd, body)
+if not ok then return false, "publish failed" end
+return true, string.format("sent %s points to %s (%dB)",
+tostring(tonumber(n) or 60), t.cmd, #body)
+end
+
 function M.publish_telemetry(items, nodeKey)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end

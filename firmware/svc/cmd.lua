@@ -1529,6 +1529,20 @@ local function reg_cmds()
         reply_json("RET:BIND=", jencode(lk.status()))
     end)
 
+    -- W:APPLYTEST=<n>: 自检 —— 造一份 n 点的 config.apply 发给设备【自己的】
+    --   command topic, broker 会送回来, 于是走的是跟平台下发完全一样的路:
+    --   解析 -> 落盘 ds_pull -> 起轮询 -> 回 result。
+    --   用途: 平台还没给这台设备配点表时, 也能把"落盘 + 回执"这条链单独验掉
+    --   (顺带量 60 点落盘那个内存峰值 —— 真机上最危险的一步)。
+    M.reg("W:APPLYTEST", function(arg)
+        local n = tonumber(trim(arg)) or 60
+        local okm, lk = pcall(require, "iot/vkboxlite_link")
+        if not okm or not lk then return M.reply("RET:FAIL:APPLYTEST:no module") end
+        local ok, err = lk.self_test(n)
+        if not ok then return M.reply("RET:FAIL:APPLYTEST:" .. tostring(err)) end
+        M.reply("RET:APPLYTEST=OK;" .. tostring(err))
+    end)
+
     -- W:MQTTRC: 只重连, 不写配置
     M.reg("W:MQTTRC", function()
         if not iot then return M.reply("RET:FAIL:MQTTRC:no iot") end

@@ -65,6 +65,25 @@ eq(link.load_binding(true).password, "12345678", "数字密码保持字符串")
 local bad = { host = "h", port = 1, clientId = "c" }
 ok(not link.set_binding(bad), "缺 bindingId/nodeKey 应拒")
 
+-- 自检用的 config.apply: 造出来必须能被自己的解析器吃下去
+-- (形状跟平台下发的真报文一致, 不一致的话自检就是自说自话)
+local selBody = link.build_self_test({ bindingId = "b-sel", credVer = 3, nodeSn = "VL20261012001-1", slave = 1 }, 60)
+ok(selBody ~= nil, "build_self_test 造出报文")
+if selBody then
+  local vkboxlite = require "iot/vkboxlite"
+  local sp = vkboxlite.parse_config_apply(selBody)
+  ok(sp ~= nil, "自检报文能被 parse_config_apply 解析")
+  if sp then
+    eq(sp.props_n, 60, "自检报文 60 个点")
+    eq(sp.props[1].name, "A1", "自检第 1 点名字")
+    eq(sp.props[60].name, "A60", "自检第 60 点名字")
+    eq(sp.props[60].addr, 59, "自检第 60 点地址")
+    eq(sp.comm and sp.comm.baud, 9600, "自检串口波特率")
+    eq(sp.devices[1] and sp.devices[1].addr, "1", "自检从站地址")
+    eq(sp.takeover, true, "自检是 takeover 形状")
+  end
+end
+
 -- 兼容 .local/pair_*.json 的字段名: url/secret/credentialVersion
 local alias = {
     url = "wss://dz.voltkun.com/mqtt", secret = "s-1",

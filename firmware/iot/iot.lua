@@ -485,6 +485,24 @@ local function platform_tick()
         S.plat_conn = true
         S.last_pub = 0          -- 连上先发一份, 不用等 60s 闸门
         pubsched.changed("prop")
+        -- 连上平台后先报一次【节点清单】(node.register):
+        --   平台据此知道这台设备挂在哪个节点下(nodeKey)、有哪些点,
+        --   之后才会把配置下发过来。之前只在 ctrl 进档时调一次 hello,
+        --   而进档那一刻 MQTT 还没连上, 那次 hello 是静默失败的 ——
+        --   平台那边就一直不知道有这台设备。
+        local codec = get_codec()
+        if codec then
+            local ac = active_cfg()
+            local rows = (ac and ac.regs) or {}
+            local rev = codec.revision(rows)
+            local okr, errr = lk.publish_node_register(rows, rev)
+            if not okr then
+                log.warn("iot", "node.register 失败: " .. tostring(errr))
+            else
+                log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
+                    " rows=" .. tostring(#rows))
+            end
+        end
     end
     if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
         platform_publish()
