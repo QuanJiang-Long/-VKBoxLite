@@ -27,6 +27,7 @@
 local util = require "util"
 local log = util.log()
 local rtos = util.try("rtos")
+local fskv = util.try("fskv")
 local cfgstore = require "cfg"
 local ctrl = require "bus/ctrl"
 
@@ -36,6 +37,47 @@ local iot = util.try("iot/iot")
 local M = {}
 
 local SLOT_POLL, SLOT_PULL = "poll", "pull"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+local want_reboot = false
+
+function M.arm_reboot() want_reboot = true end
+function M.reboot_armed() return want_reboot end
+function M.clear_reboot() want_reboot = false end
+
+function M.reboot_now(why)
+want_reboot = false
+local mode = ctrl.get_mode()
+if mode == "manual" or mode == "platform" or mode == "sniff" or mode == "idle" then
+local ok, err = pcall(cfgstore.save_sys, { boot_mode = mode })
+if not ok or err == false then
+log.warn("apply", "软重启前写 boot_mode 失败:", tostring(err))
+end
+end
+if fskv and fskv.save then pcall(fskv.save) end
+log.info("apply", "保存后软重启: mode=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
+if rtos and rtos.reboot then
+pcall(rtos.reboot)
+else
+log.warn("apply", "rtos.reboot 不可用, 跳过软重启")
+end
+end
 
 
 local function lua_free()
@@ -222,6 +264,11 @@ end
 if iot and iot.reply_config then pcall(iot.reply_config) end
 
 trc_sample("done")
+
+
+
+
+want_reboot = true
 return true
 end
 

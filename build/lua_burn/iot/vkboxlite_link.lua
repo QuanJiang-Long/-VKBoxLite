@@ -556,6 +556,15 @@ end
 publish(S.cli, t.request, M.report_frame(b))
 S.need_report = false
 
+
+
+
+local ap = dep("apply", "svc/apply")
+if ap and ap.reboot_armed and ap.reboot_armed() then
+if sys then sys.wait(2000) end
+return true
+end
+
 while S.want and S.connected do
 local f = S.frame
 if f then
@@ -615,6 +624,13 @@ log.info("vkboxlite", "apply 后回收: lua="
 .. tostring(math.floor(collectgarbage("count"))) .. "K")
 end
 if not S.want then break end
+
+
+
+local ap = dep("apply", "svc/apply")
+if ap and ap.reboot_armed and ap.reboot_armed() then
+ap.reboot_now("平台 config.apply 落盘后")
+end
 if ok then
 S.backoff = 1
 if sys then sys.wait(1000) end
@@ -774,6 +790,11 @@ if type(mi.meminfo) == "function" then
 local okm, _, u = pcall(mi.meminfo, "lua")
 if okm and type(u) == "number" then used1 = u end
 end
+
+
+
+local ap = dep("apply", "svc/apply")
+if ap and ap.clear_reboot then pcall(ap.clear_reboot) end
 return true, string.format("%s points, %dB, action=%s, luaUsed=%d->%d",
 tostring(tonumber(n) or 60), #body, tostring(action), used0, used1)
 end

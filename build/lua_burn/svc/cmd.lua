@@ -32,6 +32,22 @@ local lua_free = apply.lua_free
 
 
 
+local function schedule_reboot(why)
+if not apply.reboot_armed or not apply.reboot_armed() then return end
+local sys = util.try("sys")
+if not sys or not sys.taskInit then
+log.warn("cmd", "没有 sys.taskInit, 跳过保存后软重启")
+return
+end
+sys.taskInit(function()
+if sys.wait then sys.wait(1500) end
+apply.reboot_now(why)
+end)
+end
+
+
+
+
 
 
 local pollmod = apply.pollmod
@@ -706,6 +722,14 @@ local ok, msg, cleared, notcleared = ctrl.switch_mode(v)
 if not ok then return M.reply("RET:FAIL:MODE:" .. tostring(msg)) end
 
 
+
+
+local oks, serr = pcall(cfgstore.save_sys, { boot_mode = v })
+if not oks or serr == false then
+log.warn("cmd", "切档后写 boot_mode 失败:", tostring(serr))
+end
+
+
 up_reset("W:MODE 切档")
 
 
@@ -780,6 +804,7 @@ if not t then return M.reply("RET:FAIL:CFG:" .. jerr) end
 local ok, reason = commit_config(t)
 if not ok then return M.reply("RET:FAIL:CFG:" .. reason) end
 M.reply("RET:CFG=OK")
+schedule_reboot("手动 W:CFG 保存")
 end)
 
 
@@ -1101,6 +1126,7 @@ log.info("cmd", "分片上传提交完成 rows=" .. rows_n)
 
 
 M.reply("RET:CFINISH=OK")
+schedule_reboot("手动 W:CFINISH 分片保存")
 end)
 
 

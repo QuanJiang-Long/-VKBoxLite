@@ -582,6 +582,10 @@ local function shards_save(k, t)
     local hi = old_n
     if old_dirty and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
     for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
+    -- ⚠️ 2026-12-07: 这些 fskv.set(k,"") 全是【没 flush】的 —— 提交那一下
+    --   只 flush 了 header。保存后要软重启, 不补这一下重启就白清了
+    --   (fskv 大值块一个都没腾出来)。补一次 save。
+    if hi > n and fskv and fskv.save then pcall(fskv.save) end
     M.stage = ""
     return true
 end

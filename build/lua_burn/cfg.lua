@@ -582,6 +582,10 @@ M.stage = "shard.clean"
 local hi = old_n
 if old_dirty and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
 for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
+
+
+
+if hi > n and fskv and fskv.save then pcall(fskv.save) end
 M.stage = ""
 return true
 end

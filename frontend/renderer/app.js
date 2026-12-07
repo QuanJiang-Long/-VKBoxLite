@@ -576,8 +576,33 @@ function clearSniffState() {
   if (el.frameLog) el.frameLog.innerHTML = '<div class="frame-line"><span class="fl-desc">未进入旁听模式 —— 切到"运行模式"页选择"sniff(嗅探)"后，这里会实时显示总线上解析出的报文。</span></div>';
 }
 
-function setPortState(open, path) {
-  S.open = open;
+// ⚠️ 2026-12-07: 设备保存配置后会自动【软重启】一次(用户定的方向) —— 应答
+//   拿到之后 1.5s 串口就没了, 十几秒后设备重新枚举。这期间发指令只会超时,
+//   直接 readMode() 会把"保存成功"变成一条吓人的超时错误。
+//   这里等它回来: 轮询重开串口 + 发一条 R:INFO 探活, 通了才返回 true。
+//   最多等 45s; 期间不抛异常(保存本身已经成功, 读不回状态不该报"保存失败")。
+async function waitDeviceBack(timeoutMs = 45000) {
+  if (S.mock) return true;
+  const t0 = Date.now();
+  const path = S.port || (el.comSel && el.comSel.value);
+  while (Date.now() - t0 < timeoutMs) {
+    await new Promise(r => setTimeout(r, 2500));
+    if (!path) return false;
+    try {
+      if (S.open) { try { await window.serial.close(); } catch (e) { /* 已经掉了 */ } }
+      const r = await window.serial.open({ path, baud: 115200 });
+      if (!r || !r.ok) continue;
+      setPortState(true, path);
+      await sendCmd('R:INFO', 'INFO', 2500);
+      status('设备已重启完成', true);
+      return true;
+    } catch (e) { /* 还没起来, 下一轮再试 */ }
+  }
+  status('设备已保存并重启，但串口还没回来 —— 请稍后点「打开串口」', false);
+  return false;
+}
+
+function setPortState(open, path) {  S.open = open;
   el.btnOpen.textContent = open ? '关闭串口' : '打开串口';
   el.stPort.textContent = open ? (path || S.port) : '未连接';
   el.stPort.style.color = open ? '#0a7d2c' : '#666';

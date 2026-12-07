@@ -29,6 +29,22 @@ local M = {}
 local apply = require "svc/apply"
 local lua_free = apply.lua_free
 
+-- 保存后软重启(2026-12-07, 用户定的方向): 手动档的应答已经写完串口, 延迟
+--   一下再重启 —— PC 工具得先拿到这条 RET:CFG=OK / RET:CFINISH=OK。
+--   平台那条路不走这里(链路层要先把回执 publish 出去)。
+local function schedule_reboot(why)
+    if not apply.reboot_armed or not apply.reboot_armed() then return end
+    local sys = util.try("sys")
+    if not sys or not sys.taskInit then
+        log.warn("cmd", "没有 sys.taskInit, 跳过保存后软重启")
+        return
+    end
+    sys.taskInit(function()
+        if sys.wait then sys.wait(1500) end
+        apply.reboot_now(why)
+    end)
+end
+
 -- ⚠️ 12-fix-8 (2026-10-28): bus/poll 改成【惰性 require】(见 bus/ctrl.lua 的说明)。
 --   sniff 档不跑轮询, 这 14KB 常驻堆纯属白占; 而 sniff 档恰恰是现场崩的档位
 --   (Lua 堆 307192 字节, 池用满 98.6% -> VM exit 重启)。
@@ -704,6 +720,14 @@ local function reg_cmds()
         -- 走下游拒掉, 不会翻译成 manual/platform。
         local ok, msg, cleared, notcleared = ctrl.switch_mode(v)
         if not ok then return M.reply("RET:FAIL:MODE:" .. tostring(msg)) end
+        -- ⚠️ 2026-12-07(用户定的方向): 开机默认模式【跟随】当前模式 ——
+        --   保存后要软重启一次, 重启完必须还落在现在这个档, 否则"手动存了表、
+        --   重启后却不轮询"。W:BOOTMODE 仍然保留(可以单独设), 但任何一次
+        --   W:MODE 都会把 boot_mode 覆盖成当前档。
+        local oks, serr = pcall(cfgstore.save_sys, { boot_mode = v })
+        if not oks or serr == false then
+            log.warn("cmd", "切档后写 boot_mode 失败:", tostring(serr))
+        end
         -- 切档成功 = 这 N 片要落的槽可能变了, 暂存会话直接作废(见 W:CSHARD)。
         --   切失败不动: 模式没变, 会话还成立
         up_reset("W:MODE 切档")
@@ -780,6 +804,7 @@ local function reg_cmds()
         local ok, reason = commit_config(t)
         if not ok then return M.reply("RET:FAIL:CFG:" .. reason) end
         M.reply("RET:CFG=OK")
+        schedule_reboot("手动 W:CFG 保存")
     end)
 
     -- ==== 分片上传(W:CBEGIN / W:CSHARD / W:CFINISH / W:CSABORT) ====
@@ -1101,6 +1126,7 @@ local function reg_cmds()
         --   重发 CFINISH(会话已清 → RET:FAIL:CFINISH:没有上传会话) → 再重发 →
         --   发 CSABORT → 弹"收尾失败"。真事是【存进去了】, 用户看到的是失败。
         M.reply("RET:CFINISH=OK")
+        schedule_reboot("手动 W:CFINISH 分片保存")
     end)
 
     -- 放弃上传: 前端取消/重试整个流程时显式释放暂存, 不用等下一次第 1 片来

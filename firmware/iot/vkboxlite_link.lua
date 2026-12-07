@@ -556,6 +556,15 @@ local function run_once(b)
     publish(S.cli, t.request, M.report_frame(b))
     S.need_report = false
 
+    -- ⚠️ 2026-12-07(用户定的方向): 落盘后软重启一次 —— 但【回执必须先发出去】,
+    --   它在 RAM 里(S.pending_result), 重启就没了。上面刚把它和 config.report
+    --   publish 完, 这里留 2s 让 broker 把 QoS1 收下, 然后收尾回 _run 去重启。
+    local ap = dep("apply", "svc/apply")
+    if ap and ap.reboot_armed and ap.reboot_armed() then
+        if sys then sys.wait(2000) end
+        return true
+    end
+
     while S.want and S.connected do
         local f = S.frame
         if f then
@@ -615,6 +624,13 @@ function M._run()
                     .. tostring(math.floor(collectgarbage("count"))) .. "K")
             end
             if not S.want then break end
+            -- ⚠️ 2026-12-07(用户定的方向): 保存后软重启。run_once 已经在
+            --   "回执 + config.report 都 publish 完"之后才返回 true, 所以这里
+            --   可以放心重启(见 run_once 里那段注释)。
+            local ap = dep("apply", "svc/apply")
+            if ap and ap.reboot_armed and ap.reboot_armed() then
+                ap.reboot_now("平台 config.apply 落盘后")
+            end
             if ok then
                 S.backoff = 1
                 if sys then sys.wait(1000) end
@@ -774,6 +790,11 @@ function M.self_test(n)
         local okm, _, u = pcall(mi.meminfo, "lua")
         if okm and type(u) == "number" then used1 = u end
     end
+    -- ⚠️ 2026-12-07: 自检也走了真落盘那条路, 会把"保存后软重启"置位 ——
+    --   但自检是诊断命令(verify60 / 现场量内存), 后面还要接着读 R:STAT,
+    --   不能把它重启掉。这里显式清掉。
+    local ap = dep("apply", "svc/apply")
+    if ap and ap.clear_reboot then pcall(ap.clear_reboot) end
     return true, string.format("%s points, %dB, action=%s, luaUsed=%d->%d",
         tostring(tonumber(n) or 60), #body, tostring(action), used0, used1)
 end

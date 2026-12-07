@@ -27,6 +27,7 @@ svc/apply.lua - 配置提交：归一化 -> 落盘 -> 重启轮询 -> 平台回�
 local util = require "util"
 local log = util.log()
 local rtos = util.try("rtos")
+local fskv = util.try("fskv")
 local cfgstore = require "cfg"
 local ctrl = require "bus/ctrl"
 -- iot 只用来"落盘后让平台侧回一次配置版本"(reply_config)。
@@ -36,6 +37,47 @@ local iot = util.try("iot/iot")
 local M = {}
 
 local SLOT_POLL, SLOT_PULL = "poll", "pull"
+
+-- ============================================================
+-- 保存后软重启(2026-12-07, 用户定的方向)
+-- ============================================================
+-- 为什么: 这台设备的 Lua 池分配器【不合并相邻空闲块】, 跑一段时间就碎成
+--   "总量还剩二十几 KB, 连 1184B 连续块都拿不到"。落盘之后要做的下一件事
+--   (平台再推一次 / 重造 node.register 报文) 全都要连续大块, 于是真机上
+--   反复出现"落盘成功, 下一步就 E/mem / VM exit"。
+--   保存后软重启一次 = 每次保存完池子都是干净的, 上面那些"落盘前腾内存"的
+--   补丁退化成双保险。
+--
+-- ⚠️ 三个必须先做的事(顺序不能乱):
+--   1) 回执/应答先发出去 —— 平台那条回执在 RAM 里(S.pending_result), 重启
+--      就没了; PC 那条 RET:CFG=OK 也得先写完串口。调用方负责等, 这里只管重启。
+--   2) fskv 再 save 一次 —— shards_save 提交后清残段只 fskv.set(k,""), 没 flush,
+--      不补这一下重启就白清了(fskv 大值块没腾出来)。
+--   3) boot_mode 对齐到当前模式 —— 切档跟随(W:MODE)已经保证一致, 这里兜底:
+--      老固件可能留下"运行 platform / 开机 idle", 那样重启完就不轮询了。
+local want_reboot = false
+
+function M.arm_reboot() want_reboot = true end
+function M.reboot_armed() return want_reboot end
+function M.clear_reboot() want_reboot = false end
+
+function M.reboot_now(why)
+    want_reboot = false
+    local mode = ctrl.get_mode()
+    if mode == "manual" or mode == "platform" or mode == "sniff" or mode == "idle" then
+        local ok, err = pcall(cfgstore.save_sys, { boot_mode = mode })
+        if not ok or err == false then
+            log.warn("apply", "软重启前写 boot_mode 失败:", tostring(err))
+        end
+    end
+    if fskv and fskv.save then pcall(fskv.save) end
+    log.info("apply", "保存后软重启: mode=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
+    if rtos and rtos.reboot then
+        pcall(rtos.reboot)
+    else
+        log.warn("apply", "rtos.reboot 不可用, 跳过软重启")
+    end
+end
 
 -- Lua 池剩余字节(拿不到回 nil —— 单测/纯 5.1 里没有 rtos)。
 local function lua_free()
@@ -222,6 +264,11 @@ function M.commit(t)
     if iot and iot.reply_config then pcall(iot.reply_config) end
     -- 重启轮询(建块计划)之后采一次。还是 +15KB 往上跳就说明没走到传 n 的那条路
     trc_sample("done")
+    -- ⚠️ 2026-12-07(用户定的方向): 保存后软重启一次。这里只【置位】——
+    --   真重启必须等调用方把回执/应答发出去(平台回执在 RAM, PC 应答要写完
+    --   串口), 见文件头那三条。手动档由 cmd 延迟 1.5s 重启, 平台档由链路层
+    --   等 pending_result 发完再重启。
+    want_reboot = true
     return true
 end
 

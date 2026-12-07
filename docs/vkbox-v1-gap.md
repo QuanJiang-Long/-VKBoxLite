@@ -1151,7 +1151,40 @@ v17：`declared_rows()` 先问 **poll 手里正在轮询的那份行**（`poll.g
 影响面（修之前）：平台改了点表（60 → 80）之后，设备会采 80 个点却一直报旧的 60 个，
 直到重启；而且每 30 秒一次失败分配会慢慢啃池子。
 
-### 15.10 平台侧还没打通的（诚实记录）
+### 15.11 v18：保存后软重启 + 开机默认模式跟随（用户定的方向）
+
+**为什么**：这台设备的 Lua 池分配器**不合并相邻空闲块**，跑一段时间就碎成
+“总量还剩二十几 KB、连 1184B 连续块都拿不到”。落盘之后要做的下一件事
+（平台再推一次 / 重造 `node.register` 报文）全都要连续大块，于是真机上反复
+出现“落盘成功，下一步就 `E/mem` / `Lua VM exit`”。
+**保存后软重启一次** = 每次保存完池子都是干净的，v16/v17 那些“落盘前腾内存”
+退化成双保险。
+
+**三条必须先做的事（顺序不能乱）**：
+
+1. **回执/应答先发出去** —— 平台那条回执在 RAM 里（`S.pending_result`），
+   重启就没了 → `run_once` 在“重连后把欠账 + `config.report` 都 publish 完”
+   之后留 2s 再返回，`_run` 才 `rtos.reboot()`；手动档由 `cmd` 回完
+   `RET:CFG=OK` / `RET:CFINISH=OK` 之后延迟 1.5s 再重启。
+2. **fskv 再 save 一次** —— `shards_save` 提交后清残段只 `fskv.set(k,"")`、
+   没 flush，不补这一下重启就白清了（fskv 大值块一个都没腾出来）。
+   已在 `shards_save` 末尾补 `fskv.save()`，`reboot_now()` 里再兜一次。
+3. **boot_mode 对齐到当前模式** —— 切档跟随（下面）已经保证一致，`reboot_now()`
+   再兜底写一次（老固件可能留下“运行 platform / 开机 idle”，那样重启完不轮询）。
+
+**开机默认模式跟随**：`W:MODE=<档>` 成功后同时写 `ds_sys.boot_mode = <档>`
+（manual→manual、platform→platform、idle→idle）。
+⚠️ 代价：`W:BOOTMODE` 保留，但“运行 A、开机 B”这种用法没了 —— 任何一次
+`W:MODE` 都会把 boot_mode 覆盖成当前档。
+
+**其它**：
+- 自检（`W:APPLYTEST`）走的是同一条落盘路，会把重启置位，但它后面还要读
+  `R:STAT` —— `self_test` 末尾显式 `clear_reboot()`。
+- 前端：保存成功后不再立刻 `readMode()`（那会变成一条吓人的超时），
+  改成 `waitDeviceBack()` —— 轮询重开串口 + `R:INFO` 探活，45s 上限，
+  通了再回读；期间不抛异常（保存本身已经成功）。前端 61/61 PASS。
+
+### 15.12 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。

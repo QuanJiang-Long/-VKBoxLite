@@ -770,8 +770,12 @@ async function saveCfg() {
       await writeCfgUp(cfg, regs);
       S.cfg = cfg; S.regs = regs;
       snapClean(pre);                  // 保存成功 = 表单和设备一致，清掉「未保存」标记
-      status('配置已保存（串口参数变化时设备会自动重启轮询任务）', true);
-      toast('保存成功');
+      // ⚠️ 2026-12-07: 设备保存后会自动【软重启】一次(用户定的方向) ——
+      //   应答已经拿到, 但 1.5s 后串口就没了, 这时候发指令只会超时。
+      //   所以这里不能马上 readMode(): 先等设备回来, 再回读状态。
+      status('配置已保存，设备正在软重启（约 15 秒）…', true);
+      toast('保存成功，设备重启中');
+      await waitDeviceBack();
       await readMode();
     } catch (e) {
       const msg = cfgErr(e.message);
