@@ -916,3 +916,101 @@ I/user.poll round 1 ok=1 timeout=0 werr=0
 `.../command` 直接发 → 消息排队在这个持久会话里 → PC 断开 → 设备重连
 （同 clientId, cleanSession=false）→ 取走那帧 → 落盘 → 回 result。
 设备侧结果看 `R:STAT` 的 `platform_rev` / `platform_applied`。
+
+## 15. 2026-12-07：平台侧根因 + fskv 块预算（v13）
+
+### 15.1 平台为什么不理新盒（决定性对照实验）
+
+现象：新盒（SN `VL20261012001`）`node.register` 发出去，平台**一个字都不记** ——
+网关 5 的 `updateTime` 不动、网关日志停在 10-24、连 REJECT 都没有。
+
+对照实验（同一台 PC、同一时刻、只换凭据）：
+
+| 用哪套凭据连 broker | 网关 `updateTime` | 设备 `networkIp` |
+|---|---|---|
+| 老设备 `.local/pair_VL20061117001.json` | 立刻变成当前时间 | 变成本机 IP |
+| 新设备 `.local/pair_VL20261012001.json` | 纹丝不动 | 无 |
+
+根因：网关 5 的 `deviceId=100269` 在 `iot_device` 表里**已不存在**（`GET /prod-api/iot/device/100269`
+→ 「设备不存在或无权访问」；网关 5 备注写着「现场设备档案恢复: 重刷库丢失」）。
+平台处理 `$vkbox/v1` 帧是「网关 → iot_device」链路，设备行更新失败整帧就被丢掉。
+
+修复（全部在平台后台，设备侧一行没改）：
+
+1. `POST /prod-api/iot/device` 补设备档案 —— **必须带 `productName`**，
+   否则 MySQL 报 `Field 'product_name' doesn't have a default value`，
+   接口只回一句 `{"code":500,"msg":"系统繁忙"}`（真实原因在
+   `GET /prod-api/monitor/operlog/list` 的 `errorMsg` 里）。
+   body：`{deviceName, productId:10, productName:"VKBox网关", serialNumber,
+   deviceType:2, status:1, transport:"MQTT", firmwareVersion:1, ...}` → `deviceId=102427`。
+2. `POST /prod-api/devcom/gateway/unbindDevice?gatewayId=5` 清掉悬空引用
+   （先解绑这一步也可以单独做，解完 `deviceId` 变空）。
+3. `POST /prod-api/devcom/gateway/bindDevice?gatewayId=5&deviceId=102427`。
+
+做完这三步，设备再连：网关 5 `status=1`（在线）、设备 102427 在线带 IP，
+`node.register` 被受理 —— 平台**自动新建产品 190「VKBox网关-VL20261012001-1」**
+（60 个点，`createBy=vkbox-pairing`），节点 `nk-1` 落在产品 190 下，
+`platformSn=VL20261012001-1`、`unowned=60`。
+
+### 15.2 接管与下发（平台 API 全流程）
+
+```
+POST /prod-api/devcom/config-sync/nodes/nk-1/takeover   body {"productId":190}
+  → {"takenOver":60,"generation":1,"publish":{"sent":true,
+     "message":"已按合同 config.apply 命令发布 (快照内嵌, 非 URL)"}}
+POST /prod-api/devcom/config-sync/gateways/5/reconcile   （立即对账）
+  → semantic.sent=true, topic=$vkbox/v1/b/<bindingId>/c/3/command
+POST /prod-api/devcom/config-sync/nodes/nk-1/release     body {"productId":190}
+  → {"released":60,"owner":"gw:5","generation":2}   ← 重新接管前先释放
+```
+
+- **takeover 只在「平台还没拥有」时真的发帧**：节点已经是 `owner=platform` 再调
+  一次只回 `takenOver:0 / generation:null`，**不发**。要重发必须 `release` → `takeover`。
+- `reconcile` 发的不是 `config.apply`，是平台所谓的「**语义覆盖**」（`payloadHash`
+  每次相同），设备现在会把它记进 `R:BIND` 的 `last_op / last_op_len / last_op_head`
+  并打一条 warn（v13），不再静默 ignore。
+- `POST /devcom/gateway/forceConfigSync/{sn}` 只在 `configSyncStatus` 里留一条
+  `{"state":"pending","msgId":"hello-…"}`，对 `$vkbox/v1` 这条链路**不发任何帧**。
+- 网关级物模型/上报服务仍是空的（`GET /devcom/gateway-config/5` 无 configId）。
+
+### 15.3 设备侧：60 点落盘失败的真正原因 = fskv 大值块
+
+`config.apply` 到了、解析也过了，卡在 `fskv.set`：
+
+```
+14:17:48.437 I/mqtt mqtt closing socket ... mqtt_state:3   ← 落盘前按设计销毁 client
+14:17:49.520 W/user.cfg fskv.set failed: ds_pull.5 529B false
+14:17:49.521 W/user.vkboxlite config.apply failed: 分片5写入失败: fskv.set 拒写(片 529B): false
+```
+
+不是内存、不是单值 4096 上限（那一片才 529B），是**大值块预算**：
+值 ≥256B 每个独占一个 4K block，全片 14 个；段宽 640B 时 60 点 = 6 段 = 6 块，
+`ds_poll`（上一轮 60 点还压着）6 块 + `ds_pull` 6 块 = 12 块，再加失败留下的残段就溢出。
+128 点按 640B 切要 16 段 —— **一槽都存不下**。
+
+v13 两处改动：
+
+1. `cfg.lua` 段宽 `SHARD_MAX 640 → 1600`、`SHARD_ROWS 8 → 32`（60 点 3 段 / 128 点 6 段）。
+   `probe_block` 的缓存串同步抬到 2048B —— 预检要 1600+96=1696B，落在 1024 以上就会
+   掉进 `string.rep` 那条「5 倍膨胀」的路。
+2. `shards_save` 见到上一份 header 是 `st≠r`（写一半）时，残段扫到 `SHARD_CLEAN_MAX`(24)
+   清掉 —— 原来只按 `old_n` 清，而失败的 header 里 `n=0`，那几块永久泄漏。
+
+单测：`test_cfg_shard.lua` 加了 12)（段数压在块预算里：60 点 ≤3 段、128 点 ≤6 段、
+两槽 ≤8 段）和 13)（写一半失败后的残段必须回收）。
+
+### 15.4 一次失败的 apply 会把池子吃掉 ~48KB
+
+`14:17:00` guard 报 `lua 池剩 30960, 扫一次 276232->245696 得 61496`，
+`14:20:13` 就变成 `used 294032`（`alloc 2176` 都失败，命令层因此加载不进来，
+报的还是那句误导人的 `module "svc/cmd" not found`）。
+v13 在 `M._run()` 里落盘之后（成或败）丢一次 cfg 解码缓存 + `collectgarbage`，
+并打一行 `apply 后回收: lua=…K` 便于复核。
+
+### 15.5 抓下行原文的办法
+
+设备重连很快（`backoff=1`），PC 用设备 clientId 抢连接往往在 100ms 内被顶掉。
+`tools/capture_cmd.js` 支持 `--token <Admin-Token> --reconcile 5`：订阅后自己触发对账。
+实测仍会被设备抢先（06:16:45.455 连上 → .532 就被关），所以**更可靠的是设备自己说**：
+v13 起 `R:BIND` 直接给 `last_op / last_op_len / last_op_head`。
+

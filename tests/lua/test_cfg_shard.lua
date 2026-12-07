@@ -575,6 +575,84 @@ do
   eq(c3 == nil or #(c3.regs or {}) ~= 6, true, '不许把没提交的 6 行读出来')
 end
 
+-- ===== 12) 段数必须压在 fskv 大值块预算里 (2026-12-07 真机) =====
+-- 现场: 平台 config.apply 落 ds_pull 到 `ds_pull.5 529B` 时 fskv.set 返回 false。
+--   不是键不够, 是【值 ≥256B 每个独占一个 4K block, 全片只有 14 个】:
+--   60 点按 640B 切 = 6 段 = 6 块, ds_poll + ds_pull 两槽 12 块, 再加残段
+--   就溢出了。128 点按 640B 切是 16 段 —— 一槽就超过 14, 根本存不下。
+--   所以这条钉的是"段数 ≤ 块预算": 60 点 ≤3 段, 128 点 ≤5 段。
+-- ⚠️ 这里用【平台真实那种短点名】(A1/A2…, alias=regN)。rows() 那个把 name
+--   撑满 16 字符是为了"贴近现场最坏尺寸", 拿它算块预算会把结论放大一圈
+--   (128 行 = 7 段); 块预算要按平台真发的点名算。
+local function rows_short(n, base)
+  local r = {}
+  for i = 1, n do
+    r[i] = { addr = (base or 0) + i, count = 1, dtype = 'int32',
+             name = 'A' .. i, alias = 'reg' .. ((base or 0) + i) }
+  end
+  return r
+end
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  local ok1, e1 = cfg.save_poll({ slave = 1, regs = rows_short(60, 1) })
+  eq(ok1, true, '60 点存得下: ' .. tostring(e1))
+  local seg60 = keys_of('ds_poll')
+  if seg60 > 3 then
+    print(string.format('FAIL: 60 点切了 %d 段(每段独占一个 4K 块, 预算 3 段)', seg60)); fails = fails + 1
+  end
+  -- 另一槽同时存在: 两槽加起来也要给残段留余量
+  local ok2, e2 = cfg.save_pull({ slave = 1, regs = rows_short(60, 1) })
+  eq(ok2, true, '60 点两槽并存: ' .. tostring(e2))
+  local seg_pull = keys_of('ds_pull')
+  if seg60 + seg_pull > 8 then
+    print(string.format('FAIL: 两槽一共 %d 段, 越过块预算', seg60 + seg_pull)); fails = fails + 1
+  end
+
+  local ok3, e3 = cfg.save_infer({ slave = 1, regs = rows_short(128, 1) })
+  eq(ok3, true, '128 点存得下: ' .. tostring(e3))
+  local seg128 = keys_of('ds_infer')
+  -- 短点名下一行落盘约 75B: 128 点 ≈ 9.6KB = 6 段 = 6 块。
+  -- 两槽都存 128 点是 12 块 —— 仍在 14 块之内(老 640B 段宽要 16 块, 一槽就爆)。
+  if seg128 > 6 then
+    print(string.format('FAIL: 128 点切了 %d 段(预算 6 段)', seg128)); fails = fails + 1
+  end
+end
+
+-- ===== 13) 写一半失败留下的残段必须回收 (2026-12-07 真机) =====
+-- 14:17:49 那次失败把 ds_pull 的 header 停在 st=w(n=0), 可 1..4 段已经
+--   写进 flash 了。下一次保存读到的 old_n 是 0, 光按 old_n 清 —— 那 4 块
+--   永远回不来(每块还是一个 4K block)。所以 st=w 时要扫到 SHARD_CLEAN_MAX。
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  -- 造一份"写一半": 先写头(st=w)+若干段, 提交那一下拒绝
+  set_log = {}
+  COMMIT_FAIL = true
+  local okf = cfg.save_pull({ slave = 1, regs = rows(60, 1) })
+  COMMIT_FAIL = false
+  eq(okf, false, '提交失败判失败(造出 st=w 的半成品)')
+  local seg_bad = keys_of('ds_pull')
+  if seg_bad < 2 then
+    print(string.format('FAIL: 半成品只留下 %d 段, 用例前提没造出来', seg_bad)); fails = fails + 1
+  end
+
+  -- 再存一份小的: 残段必须清干净(不能白占块)
+  set_log = {}
+  local ok2, e2 = cfg.save_pull({ slave = 1, regs = rows(4, 1) })
+  eq(ok2, true, '半成品之后还能正常保存: ' .. tostring(e2))
+  local seg_ok = keys_of('ds_pull')
+  eq(seg_ok, 1, '4 行只有 1 段')
+  local stale = 0
+  for k, v in pairs(store) do
+    local i = tonumber(k:match('^ds_pull%.(%d+)$'))
+    if i and i > seg_ok and v ~= '' then stale = stale + 1 end
+  end
+  eq(stale, 0, 'st=w 留下的残段全清掉了(每段都是一个 4K 块)')
+  local c = cfg.load_pull()
+  eq(c and #c.regs or -1, 4, '读回来是 4 行(残段没混进来)')
+end
+
 if fails > 0 then
   print(string.format('FAIL: %d 个断言不过', fails))
   os.exit(1)

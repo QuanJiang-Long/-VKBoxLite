@@ -146,6 +146,12 @@ local S = {
     pending_result = nil,   -- {topic, payload} 回连后补发
     frame = nil,            -- {topic, payload} 下行暂存
     need_report = false,
+    -- ⚠️ 2026-12-07: 最后一条下行帧的"它到底是什么"。平台除了 config.apply
+    --   还会发别的命令(那次"语义覆盖"帧到了设备, 却被 ignore 分支静默吞掉,
+    --   现场只能靠 rx 计数猜"收到了但没受理", 花了很久才定位)。留三格给
+    --   R:BIND 读, 下次一眼看得出 operation / 长度 / 报文头。
+    last_op = nil, last_op_len = 0, last_op_head = nil,
+    apply_tried = false,    -- 这一轮跑过落盘(成不成都算), _run 里据此回收
 }
 M.S = S
 
@@ -281,6 +287,8 @@ function M.status()
         connected = S.connected, subscribed = S.subscribed,
         tries = S.tries, last_err = S.last_err,
         rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
+        -- 最后一条下行帧是什么(不认的命令也记): 现场不用再靠 rx 猜
+        last_op = S.last_op, last_op_len = S.last_op_len, last_op_head = S.last_op_head,
         -- 现役 topic ($vkbox/v1): 前端「平台绑定」面板显示它们
         topics = (b.bindingId ~= nil) and topics(b) or nil,
     }
@@ -351,6 +359,11 @@ function M.on_frame(topic, payload)
     local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
     local reqId = payload:match('"requestId"%s*:%s*"([^"]*)"')
 
+    -- 记下这一帧是什么(不管受不受理): 现场只靠 rx 计数猜不出"收到但没认"。
+    S.last_op = op or "(无 operation 字段)"
+    S.last_op_len = #payload
+    S.last_op_head = payload:sub(1, 160)
+
     if op == "config.apply" then
         -- QoS1 重投：同一个 requestId 不再落第二遍盘，直接回上次结果
         if reqId and reqId == S.last_apply_id and S.last_apply_res then
@@ -377,6 +390,10 @@ function M.on_frame(topic, payload)
         return t.request, M.report_frame(b), "report"
     end
 
+    -- 不认的命令: 以前这里一声不吭 —— 平台发了什么、为什么没反应, 现场
+    --   只能从 rx 计数反推(2026-12-07 那帧"语义覆盖"就是这么拖住的)。
+    log.warn("vkboxlite", "下行帧未受理 op=" .. tostring(S.last_op)
+        .. " len=" .. tostring(S.last_op_len) .. " head=" .. tostring(S.last_op_head))
     return nil, nil, "ignore"
 end
 
@@ -504,6 +521,7 @@ local function run_once(b)
                 -- 落盘前先腾 20KB：MQTT client 是此刻最大的一块常驻
                 destroy()
                 collectgarbage("collect")
+                S.apply_tried = true
             end
             local ot, op = M.on_frame(f.topic, f.payload)
             if ot and op then
@@ -539,6 +557,19 @@ function M._run()
         else
             local ok = run_once(b)
             destroy()
+            -- 落过盘(成或败)之后把这趟的零碎还回去。实测一次失败的
+            --   config.apply 会把池子吃掉 ~48KB 不放(解析表 + 分片串 +
+            --   cfg 的解码缓存), 下一帧 11KB 就再也进不来(2026-12-07
+            --   14:09:34 `alloc 1184` 失败就是这一下)。成功那趟也顺手
+            --   收一遍 —— 落盘后 poll 自己那份表本来就不靠缓存。
+            if S.apply_tried then
+                S.apply_tried = false
+                local okc, cfgstore = pcall(require, "cfg")
+                if okc and cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+                collectgarbage("collect")
+                log.info("vkboxlite", "apply 后回收: lua="
+                    .. tostring(math.floor(collectgarbage("count"))) .. "K")
+            end
             if not S.want then break end
             if ok then
                 S.backoff = 1

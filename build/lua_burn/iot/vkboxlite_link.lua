@@ -146,6 +146,12 @@ last_apply_id = nil, last_apply_res = nil,
 pending_result = nil,   -- {topic, payload} 回连后补发
 frame = nil,            -- {topic, payload} 下行暂存
 need_report = false,
+
+
+
+
+last_op = nil, last_op_len = 0, last_op_head = nil,
+apply_tried = false,    -- 这一轮跑过落盘(成不成都算), _run 里据此回收
 }
 M.S = S
 
@@ -282,6 +288,8 @@ connected = S.connected, subscribed = S.subscribed,
 tries = S.tries, last_err = S.last_err,
 rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
 
+last_op = S.last_op, last_op_len = S.last_op_len, last_op_head = S.last_op_head,
+
 topics = (b.bindingId ~= nil) and topics(b) or nil,
 }
 end
@@ -351,6 +359,11 @@ S.rx = S.rx + 1
 local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
 local reqId = payload:match('"requestId"%s*:%s*"([^"]*)"')
 
+
+S.last_op = op or "(无 operation 字段)"
+S.last_op_len = #payload
+S.last_op_head = payload:sub(1, 160)
+
 if op == "config.apply" then
 
 if reqId and reqId == S.last_apply_id and S.last_apply_res then
@@ -377,6 +390,10 @@ S.need_report = true
 return t.request, M.report_frame(b), "report"
 end
 
+
+
+log.warn("vkboxlite", "下行帧未受理 op=" .. tostring(S.last_op)
+.. " len=" .. tostring(S.last_op_len) .. " head=" .. tostring(S.last_op_head))
 return nil, nil, "ignore"
 end
 
@@ -504,6 +521,7 @@ if is_apply then
 
 destroy()
 collectgarbage("collect")
+S.apply_tried = true
 end
 local ot, op = M.on_frame(f.topic, f.payload)
 if ot and op then
@@ -539,6 +557,19 @@ if sys then sys.wait(5000) end
 else
 local ok = run_once(b)
 destroy()
+
+
+
+
+
+if S.apply_tried then
+S.apply_tried = false
+local okc, cfgstore = pcall(require, "cfg")
+if okc and cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+collectgarbage("collect")
+log.info("vkboxlite", "apply 后回收: lua="
+.. tostring(math.floor(collectgarbage("count"))) .. "K")
+end
 if not S.want then break end
 if ok then
 S.backoff = 1

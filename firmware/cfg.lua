@@ -165,8 +165,12 @@ local function probe_block(n)
     --   把自己探死: 明明 734B 拿得到, 它去要 3.7KB 于是失败,
     --   接着 ensure_block 判"连续块不够", 整次保存被自己的预检否掉。
     --   改成对一块缓存串做 string.sub: 一次分配正好 n 字节。
-    if n <= 1024 then
-        PROBE_SRC = PROBE_SRC or string.rep("x", 1024)
+    --   ⚠️ 2026-12-07: 缓存宽度从 1024 抬到 2048 —— 段宽改成 1600(段要
+    --   吃满一个 4K 块)之后, 预检要 1600+96=1696B, 落在 1024 以上就会
+    --   掉进 string.rep 那条 5 倍膨胀的路。多占的 1KB 常驻换"每次写盘
+    --   的预检都是精确尺寸", 值得。
+    if n <= 2048 then
+        PROBE_SRC = PROBE_SRC or string.rep("x", 2048)
         local ok, s = pcall(string.sub, PROBE_SRC, 1, n)
         return ok and type(s) == "string" and #s == n
     end
@@ -316,10 +320,21 @@ end
 -- 段宽/段行数: 越小越不怕"最大连续块只剩 1~2KB"的现场。
 --   写盘路径的每一次分配都要一块连续内存: probe_block 的 string.rep 会
 --   按 2 的幂扩(见 shards_save 上面那段), 段宽 1.2KB 时探针实际要 2048。
---   取 640/8: 一行 ~70B, 8 行 ≈ 560B, 探针最多要 1024, 在这条水位线上稳得多。
---   代价只是段数变多(60 点 = 8 段, 128 点 = 16 段), fskv 键完全够用。
-local SHARD_ROWS = 8
-local SHARD_MAX = 640
+--   ⚠️ 2026-12-07 真机: 段数的瓶颈不是"键够不够", 是【fskv 大值块】——
+--   值 ≥256B 每个独占一个 4K block, 全片只有 14 个(见 firmware/README.md)。
+--   640/8 时 60 点 = 6 段 = 6 块, ds_poll + ds_pull 两槽并存就是 12 块,
+--   再叠上"写一半失败"留下的残段, 平台 config.apply 落到第 5 段就
+--   fskv.set 返回 false(真机 2026-12-07 14:17:49 `ds_pull.5 529B false`)。
+--   更硬的一条: 128 点(≈8KB)按 640B 切是 16 段 > 14 个块, 一槽都存不下。
+--   所以段宽必须往"一段吃满一个 4K 块"靠: 取 1600/32 ——
+--     60 点 ≈ 3.7KB = 3 段 = 3 块, 128 点 ≈ 8KB = 5 段 = 5 块,
+--     两槽并存也就 6~10 块。
+--   代价是单次要一块 1.7KB 的连续内存(probe_block 走 2KB 缓存口径, 精确)。
+local SHARD_ROWS = 32
+local SHARD_MAX = 1600
+-- 残段清扫上限: 上一份是"写一半"(st=w) 时段数没有可信上限, 只清到这里。
+--   比最坏情况(128 点 = 5 段, 老 640B 段宽 = 16 段)留足余量即可。
+local SHARD_CLEAN_MAX = 24
 local SHARD_VER = 1
 local SHARD_W, SHARD_R = "w", "r"
 
@@ -478,12 +493,16 @@ local function shards_save(k, t)
     --   LuatOS 的 C json 解码按输入长度的几倍要连续块, 池子贴顶时它会 raise)。
     --   老 header 读不出来只会让残段键多留几个 —— 读侧只认 header 里的 n,
     --   正确性一点不受影响, 绝不能因此让整次保存失败。
-    local old_n = 0
+    local old_n, old_dirty = 0, false
     M.stage = "shard.old"
     local okh, oh = pcall(dec_json, kv_get(k))
     if okh and oh then
-        local on = shard_of(oh)
+        local on, ost = shard_of(oh)
         if on and on > 0 then old_n = on end
+        -- st 不是 r = 上一次保存在中途断了: 那时候 header 里的 n 是 0,
+        --   光按 old_n 清不掉它已经写进去的那几段(残段会永久占块, 真机
+        --   2026-12-07 就撞到这条: 失败的 ds_pull 留下 4 块没人回收)
+        if ost and ost ~= SHARD_R then old_dirty = true end
     end
 
     -- 动 header 之前先确认"一段装得下"(段宽有上限, 不必先编出来量)。
@@ -544,9 +563,13 @@ local function shards_save(k, t)
     if not ok3 then return false, "分片提交失败: " .. tostring(err3) end
 
     -- 残段(n < old_n 时多出来的那几把)清掉。读侧只认 header 里的 n, 所以
-    --   残段不影响正确性, 但会白占 fskv 空间; 清失败也不该让保存失败
+    --   残段不影响正确性, 但会白占 fskv 空间(每个 ≥256B 的段独占一个 4K
+    --   block, 全片只有 14 个); 清失败也不该让保存失败。
+    --   old_dirty: 上一份是"写一半", 段号上限不可信 → 扫到 SHARD_CLEAN_MAX。
     M.stage = "shard.clean"
-    for i = n + 1, old_n do pcall(fskv.set, shard_key(k, i), "") end
+    local hi = old_n
+    if old_dirty and old_dirty ~= SHARD_R and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
+    for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
     M.stage = ""
     return true
 end

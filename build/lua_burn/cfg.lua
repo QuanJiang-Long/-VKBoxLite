@@ -165,8 +165,12 @@ collectgarbage("collect")          -- 上一轮的碎渣先收掉, 否则探不�
 
 
 
-if n <= 1024 then
-PROBE_SRC = PROBE_SRC or string.rep("x", 1024)
+
+
+
+
+if n <= 2048 then
+PROBE_SRC = PROBE_SRC or string.rep("x", 2048)
 local ok, s = pcall(string.sub, PROBE_SRC, 1, n)
 return ok and type(s) == "string" and #s == n
 end
@@ -318,8 +322,19 @@ end
 
 
 
-local SHARD_ROWS = 8
-local SHARD_MAX = 640
+
+
+
+
+
+
+
+
+local SHARD_ROWS = 32
+local SHARD_MAX = 1600
+
+
+local SHARD_CLEAN_MAX = 24
 local SHARD_VER = 1
 local SHARD_W, SHARD_R = "w", "r"
 
@@ -478,12 +493,16 @@ end
 
 
 
-local old_n = 0
+local old_n, old_dirty = 0, false
 M.stage = "shard.old"
 local okh, oh = pcall(dec_json, kv_get(k))
 if okh and oh then
-local on = shard_of(oh)
+local on, ost = shard_of(oh)
 if on and on > 0 then old_n = on end
+
+
+
+if ost and ost ~= SHARD_R then old_dirty = true end
 end
 
 
@@ -545,8 +564,12 @@ if not ok3 then return false, "分片提交失败: " .. tostring(err3) end
 
 
 
+
+
 M.stage = "shard.clean"
-for i = n + 1, old_n do pcall(fskv.set, shard_key(k, i), "") end
+local hi = old_n
+if old_dirty and old_dirty ~= SHARD_R and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
+for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
 M.stage = ""
 return true
 end
