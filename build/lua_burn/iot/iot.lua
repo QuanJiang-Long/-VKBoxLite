@@ -167,12 +167,13 @@ end
 
 
 
+
+
+
+
 local function declared_rows()
-local m = get_mode()
-if m == "platform" or m == "pollpull" then
 local okq, cq = pcall(cfgstore.load_pull)
 if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
-end
 local ac = active_cfg()
 local rows = (ac and ac.regs) or {}
 if #rows > 0 then return rows end
@@ -479,12 +480,23 @@ return false, "empty config"
 end
 local pm = get_poll()
 if pm and pm.is_running() then pcall(pm.stop) end
+
+
+
+
+
+
+
+
+local okc, collector = pcall(require, "data/collector")
+if okc and collector and collector.clear_all then pcall(collector.clear_all) end
+local base = (cfgstore.load_pull_head and cfgstore.load_pull_head()) or nil
+if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
 collectgarbage("collect")
 collectgarbage("collect")
 local codec = get_codec()
 if not codec then return false, "vkboxlite 编解码不可用" end
-local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
-local pc = codec.to_poll(parsed, base)
+local pc = codec.to_poll(parsed, base or {})
 
 
 

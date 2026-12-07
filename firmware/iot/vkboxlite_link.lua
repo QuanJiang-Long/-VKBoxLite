@@ -342,7 +342,9 @@ function M.apply(b, parsed, reqId)
 end
 
 -- 处理一条下行帧。返回 (out_topic, out_payload, action)；不用回时返回 nil
-function M.on_frame(topic, payload)
+-- holder(可选) = 调用方那张 {topic, payload} 表: 解析完我们会把它的 payload
+--   置 nil, 免得 11KB 原文在落盘那一步还挂在调用方手里(见下面那段注释)。
+function M.on_frame(topic, payload, holder)
     if type(topic) ~= "string" or type(payload) ~= "string" or payload == "" then
         return nil, nil, "bad"
     end
@@ -370,6 +372,13 @@ function M.on_frame(topic, payload)
             return t.result, S.last_apply_res, "dup"
         end
         local parsed, perr = vkboxlite.parse_config_apply(payload)
+        -- ⚠️ 2026-12-07: 解析完立刻把 11KB 原文放掉 —— 自己这份 + 调用方
+        --   holder 那份。落盘那一步是整条链最紧的地方(第二次下发真机就是
+        --   在这里 `alloc 1184` 失败 → Lua VM exit, 连 pcall 都接不住)。
+        payload = nil
+        if holder then holder.payload = nil end
+        -- 缓存的注册报文(8KB)这趟用不上, 落盘后反正要按新点表重造: 先放掉。
+        M.invalidate_node_register()
         if not parsed then
             S.failed = S.failed + 1
             return t.result, vkboxlite.result({
@@ -388,6 +397,31 @@ function M.on_frame(topic, payload)
     if op == "config.get" then
         S.need_report = true
         return t.request, M.report_frame(b), "report"
+    end
+
+    if op == "semantic.apply" then
+        -- 平台侧的【显示语义】覆盖。2026-12-07 真机原文:
+        --   {"operation":"semantic.apply","payload":{"generation":0,
+        --    "items":[{"nodeKey":"nk-1","points":[{"id":"A1","label":"A1","unit":""},…60 个]}]}}
+        -- ⚠️ 设备侧【不需要改任何东西】, 这一帧只回执:
+        --   · 我们的遥测只发 id + value + sampledAt + quality(见 vkboxlite.telemetry),
+        --     label/unit 是平台自己的显示数据, 设备上没有用武之地;
+        --   · 更不能拿 label 去改 row.name —— node.register 是拿 row.name 当 id
+        --     报的, 改了就把下一次注册的点 id 改了, 反而把平台的点映射搞坏。
+        --   所以"applied"的含义就是"收到, 无需设备侧变更"。
+        local gen = tonumber(payload:match('"generation"%s*:%s*(%-?%d+)')) or 0
+        S.semantic_n = (S.semantic_n or 0) + 1
+        log.info("vkboxlite", "semantic.apply 回执(设备侧无需变更) gen=" .. tostring(gen)
+            .. " n=" .. tostring(S.semantic_n))
+        return t.result, vkboxlite.result({
+            requestId = reqId or "", bindingId = b.bindingId,
+            credentialVersion = b.credVer or 1, operation = "semantic.apply",
+        }, {
+            status = "applied", code = "OK",
+            appliedVersion = tonumber(b.appliedVersion) or 0,
+            actualRevision = tonumber(b.revision) or 0,
+            generation = gen,
+        }), "semantic"
     end
 
     -- 不认的命令: 以前这里一声不吭 —— 平台发了什么、为什么没反应, 现场
@@ -533,7 +567,7 @@ local function run_once(b)
                 collectgarbage("collect")
                 S.apply_tried = true
             end
-            local ot, op = M.on_frame(f.topic, f.payload)
+            local ot, op = M.on_frame(f.topic, f.payload, f)
             if ot and op then
                 if is_apply then
                     S.pending_result = { ot, op }   -- 回连后补发

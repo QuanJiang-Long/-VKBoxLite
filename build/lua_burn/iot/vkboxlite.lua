@@ -512,8 +512,16 @@ return concat(p)
 end
 
 
+
+
+
+
 function M.result(ctx, r)
 r = r or {}
+local gen = ""
+if r.generation ~= nil then
+gen = ',"generation":' .. format("%d", tonumber(r.generation) or 0)
+end
 return concat({
 '{"protocolVersion":1,"requestId":', M.jstr(ctx.requestId),
 ',"bindingId":', M.jstr(ctx.bindingId),
@@ -523,8 +531,11 @@ return concat({
 ',"code":', M.jstr(r.code or "OK"),
 ',"appliedVersion":', format("%d", r.appliedVersion or 0),
 ',"actualRevision":', format("%d", r.actualRevision or 0),
+gen,
 ',"payload":{"outcome":', M.jstr(r.outcome or r.status or "applied"),
-',"failureDetail":', M.jstr(r.detail or ""), "}}",
+',"failureDetail":', M.jstr(r.detail or ""),
+(r.generation ~= nil and (',"generation":' .. format("%d", tonumber(r.generation) or 0)) or ""),
+"}}",
 })
 end
 

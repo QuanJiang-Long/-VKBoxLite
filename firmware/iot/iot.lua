@@ -165,14 +165,15 @@ end
 --   (ds_poll —— 用户手配的那份)。两者一致时没有差别。
 -- ⚠️ 2026-12-07 真机: 开机那一刻 poll 还没起来(active_cfg() 是空的), 而
 --   注册报文恰恰是在 poll 起来【之前】备好的 —— 只看 active_cfg/ds_poll
---   就会报 rows=0(真机 15:35:56.641 `node.register 报文已备好 rows=0`,
---   而那时 ds_pull 里 60 行明明在)。所以 platform 档先读 ds_pull。
+--   就会报 rows=0(真机 15:35:56.641 / 15:58:02.774 两次都是 `rows=0`,
+--   而那时 ds_pull 里 60 行明明在)。所以先读 ds_pull。
+--   ⚠️ 不能用 get_mode() 当门槛: 备报文发生在 switch_mode 完成【之前】,
+--   那时 ctrl 记的还是 idle(v15 试过, 照样 rows=0)。
+--   这份报文只在 platform 腿才发(手动档不发 node.register), 所以"ds_pull
+--   有行就用它"不会串到手动档。
 local function declared_rows()
-    local m = get_mode()
-    if m == "platform" or m == "pollpull" then
-        local okq, cq = pcall(cfgstore.load_pull)
-        if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
-    end
+    local okq, cq = pcall(cfgstore.load_pull)
+    if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
     local ac = active_cfg()
     local rows = (ac and ac.regs) or {}
     if #rows > 0 then return rows end
@@ -479,12 +480,23 @@ local function platform_on_apply(parsed)
     end
     local pm = get_poll()
     if pm and pm.is_running() then pcall(pm.stop) end
+    -- ⚠️ 2026-12-07 真机(第二次下发): 走到这里时池子已经很紧 ——
+    --   设备带着 60 点真实数据轮询了三分半, used 285688/307192, 最大连续块
+    --   连 1184B 都没有, 落盘里的 join_parts 一失败就是【Lua VM exit】
+    --   (不是能 pcall 的 Lua 错误)。所以落盘前把这趟用不上的全放掉:
+    --   ① 采集缓存: poll.stop() 只清 poll 自己那份, dataCache 那 60 行 + id 串
+    --      一直没人清(ctrl 的注释里写着这条漏)—— 只有 mon.stop() 会清;
+    --   ② 配置解码缓存: base 只要标量, 改走 load_pull_head() 只解 header,
+    --      整份解码表(60 行 ≈ 24KB)随后直接放掉。
+    local okc, collector = pcall(require, "data/collector")
+    if okc and collector and collector.clear_all then pcall(collector.clear_all) end
+    local base = (cfgstore.load_pull_head and cfgstore.load_pull_head()) or nil
+    if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
     collectgarbage("collect")
     collectgarbage("collect")
     local codec = get_codec()
     if not codec then return false, "vkboxlite 编解码不可用" end
-    local base = cfgstore.load_pull() or cfgstore.load_poll() or {}
-    local pc = codec.to_poll(parsed, base)
+    local pc = codec.to_poll(parsed, base or {})
     -- ⚠️ 2026-12-04: 这里原来 require "svc/cmd" 再取 commit_config ——
     --   等于在"内存最紧的一秒"现拉 69KB 的命令层进来(真机实测: 60 点报文
     --   11KB + 点表 12KB + JSON 5KB 已经要 28KB 连续, 池子只剩 27KB)。

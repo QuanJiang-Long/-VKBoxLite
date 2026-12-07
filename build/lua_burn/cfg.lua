@@ -1065,6 +1065,25 @@ function M.poll_src() return (src_of(K_POLL)) end
 function M.pull_src() return (src_of(K_PULL)) end
 
 
+
+
+
+
+
+
+function M.load_pull_head()
+local v, why = kv_read(K_PULL)
+if why or not v then return nil end
+local h = dec_json(v)
+if type(h) ~= "table" then return nil end
+return {
+baud = h.baud, databits = h.databits, stopbits = h.stopbits,
+parity = h.parity, slave = h.slave, interval_ms = h.interval_ms,
+timeout_ms = h.timeout_ms,
+}
+end
+
+
 function M.infer_src() return (src_of(K_INFER)) end
 
 

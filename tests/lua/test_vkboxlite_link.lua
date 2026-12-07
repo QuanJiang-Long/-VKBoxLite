@@ -212,6 +212,30 @@ eq(ot6, "$vkbox/v1/b/" .. b.bindingId .. "/c/2/request", "report 走 request 面
 ok(op6 and op6:find('"operation":"config.report"', 1, true) ~= nil, "report operation")
 ok(op6 and op6:find('"reportedRevision":12', 1, true) ~= nil, "reportedRevision")
 
+-- ---------- 6b. semantic.apply: 只回执, 不许动任何设备状态 ----------
+-- 真机原文(2026-12-07): payload.generation + items[].points[].{id,label,unit}
+--   设备侧不需要改: 遥测只发 id+value, label/unit 是平台自己的显示数据;
+--   更不能拿 label 去改 row.name(node.register 拿它当 id 报)。
+do
+    local before_n = link.S.semantic_n or 0
+    local ot, op, act = link.on_frame(
+        "$vkbox/v1/b/" .. b.bindingId .. "/c/2/command",
+        '{"protocolVersion":1,"requestId":"rq-sem-1","bindingId":"' .. b.bindingId
+        .. '","credentialVersion":2,"operation":"semantic.apply","payload":{"generation":0,'
+        .. '"items":[{"nodeKey":"nk-1","points":[{"id":"A1","label":"温度","unit":"℃"}]}]}}')
+    eq(act, "semantic", "semantic.apply 应回执")
+    eq(ot, "$vkbox/v1/b/" .. b.bindingId .. "/c/2/result", "回执走 result 面")
+    ok(op and op:find('"operation":"semantic.apply"', 1, true) ~= nil, "回执 operation")
+    ok(op and op:find('"status":"applied"', 1, true) ~= nil, "回执 status=applied")
+    ok(op and op:find('"generation":0', 1, true) ~= nil, "把帧里的 generation 原样带回去")
+    eq(link.S.semantic_n or 0, before_n + 1, "计数 +1")
+    -- 不认的命令仍然不受理(并把全文留给日志)
+    local _, _, act2 = link.on_frame(
+        "$vkbox/v1/b/" .. b.bindingId .. "/c/2/command",
+        '{"protocolVersion":1,"requestId":"rq-x","operation":"whatever.apply","payload":{}}')
+    eq(act2, "ignore", "不认的命令仍 ignore")
+end
+
 -- ---------- 7. telemetry ----------
 local cap = {}
 link.S.cli = { publish = function(_, t, p, q) cap[#cap + 1] = { t, p, q }; return true end }

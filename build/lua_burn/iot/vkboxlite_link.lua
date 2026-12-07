@@ -342,7 +342,9 @@ return res
 end
 
 
-function M.on_frame(topic, payload)
+
+
+function M.on_frame(topic, payload, holder)
 if type(topic) ~= "string" or type(payload) ~= "string" or payload == "" then
 return nil, nil, "bad"
 end
@@ -370,6 +372,13 @@ if reqId and reqId == S.last_apply_id and S.last_apply_res then
 return t.result, S.last_apply_res, "dup"
 end
 local parsed, perr = vkboxlite.parse_config_apply(payload)
+
+
+
+payload = nil
+if holder then holder.payload = nil end
+
+M.invalidate_node_register()
 if not parsed then
 S.failed = S.failed + 1
 return t.result, vkboxlite.result({
@@ -388,6 +397,31 @@ end
 if op == "config.get" then
 S.need_report = true
 return t.request, M.report_frame(b), "report"
+end
+
+if op == "semantic.apply" then
+
+
+
+
+
+
+
+
+
+local gen = tonumber(payload:match('"generation"%s*:%s*(%-?%d+)')) or 0
+S.semantic_n = (S.semantic_n or 0) + 1
+log.info("vkboxlite", "semantic.apply 回执(设备侧无需变更) gen=" .. tostring(gen)
+.. " n=" .. tostring(S.semantic_n))
+return t.result, vkboxlite.result({
+requestId = reqId or "", bindingId = b.bindingId,
+credentialVersion = b.credVer or 1, operation = "semantic.apply",
+}, {
+status = "applied", code = "OK",
+appliedVersion = tonumber(b.appliedVersion) or 0,
+actualRevision = tonumber(b.revision) or 0,
+generation = gen,
+}), "semantic"
 end
 
 
@@ -533,7 +567,7 @@ destroy()
 collectgarbage("collect")
 S.apply_tried = true
 end
-local ot, op = M.on_frame(f.topic, f.payload)
+local ot, op = M.on_frame(f.topic, f.payload, f)
 if ot and op then
 if is_apply then
 S.pending_result = { ot, op }   -- 回连后补发

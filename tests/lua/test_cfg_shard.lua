@@ -751,6 +751,30 @@ do
   eq(#t.regs, 2, 'regs 原样还在')
 end
 
+-- ===== 17) load_pull_head: 只给标量, 不带寄存器表 (2026-12-07) =====
+-- 落盘前要拿"当前配置"当 to_poll 的 base, 原来走 load_pull() = 把 3 段全解
+--   一遍(60 行 ≈ 20KB+ 连续块), 而那一刻正是池子最紧的时候(第二次下发真机
+--   就是这么把 VM 打死的)。to_poll 只读 base 的七个标量, 所以只解 header。
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  local rows_in = {}
+  for i = 1, 60 do
+    rows_in[i] = { addr = i - 1, count = 1, dtype = 'uint16', name = 'A' .. i, alias = 'A' .. i }
+  end
+  eq(cfg.save_pull({ slave = 3, baud = 19200, interval_ms = 3000, timeout_ms = 250, regs = rows_in }), true, '存 60 点')
+  local h = cfg.load_pull_head()
+  eq(type(h), 'table', 'load_pull_head 给表')
+  eq(h and h.baud, 19200, 'baud 标量在')
+  eq(h and h.slave, 3, 'slave 标量在')
+  eq(h and h.interval_ms, 3000, 'interval_ms 标量在')
+  eq(h and h.timeout_ms, 250, 'timeout_ms 标量在')
+  eq(h and h.regs, nil, '不带寄存器表(那 20KB 才是要省的)')
+  -- 没写过就回 nil, 不许编一份默认值出来
+  local cfg2 = fresh()
+  eq(cfg2.load_pull_head(), nil, '空槽回 nil')
+end
+
 if fails > 0 then
   print(string.format('FAIL: %d 个断言不过', fails))
   os.exit(1)

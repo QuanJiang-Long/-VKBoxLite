@@ -511,9 +511,17 @@ function M.telemetry(ctx, nodeKey, items)
     return concat(p)
 end
 
--- config.apply 回执
+-- config.apply / semantic.apply 回执
+-- ⚠️ 2026-12-07: r.generation 给了就【顶层和 payload 各带一份】。平台那条
+--   semantic.apply 帧里带 payload.generation, 回执把它原样带回去 —— 平台
+--   到底看哪个字段我们没有文档(实测 config.apply 那条回执平台一个字段都不认),
+--   带两份不花钱, 省得再来一轮"猜字段"。
 function M.result(ctx, r)
     r = r or {}
+    local gen = ""
+    if r.generation ~= nil then
+        gen = ',"generation":' .. format("%d", tonumber(r.generation) or 0)
+    end
     return concat({
         '{"protocolVersion":1,"requestId":', M.jstr(ctx.requestId),
         ',"bindingId":', M.jstr(ctx.bindingId),
@@ -523,8 +531,11 @@ function M.result(ctx, r)
         ',"code":', M.jstr(r.code or "OK"),
         ',"appliedVersion":', format("%d", r.appliedVersion or 0),
         ',"actualRevision":', format("%d", r.actualRevision or 0),
+        gen,
         ',"payload":{"outcome":', M.jstr(r.outcome or r.status or "applied"),
-        ',"failureDetail":', M.jstr(r.detail or ""), "}}",
+        ',"failureDetail":', M.jstr(r.detail or ""),
+        (r.generation ~= nil and (',"generation":' .. format("%d", tonumber(r.generation) or 0)) or ""),
+        "}}",
     })
 end
 

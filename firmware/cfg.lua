@@ -1064,6 +1064,25 @@ function M.poll_src() return (src_of(K_POLL)) end
 -- (没拉过就必须先走 hello 拉一次, 否则拿 default 去轮询等于凭空造一套寄存器表)
 function M.pull_src() return (src_of(K_PULL)) end
 
+-- 只读平台槽的【header 标量】(baud/slave/interval/timeout…), 【不】解寄存器表。
+-- ⚠️ 2026-12-07 真机: 平台 config.apply 落盘前要拿"当前配置"当 to_poll 的
+--   base, 原来走 load_pull() —— 那是把 3 段全解一遍(60 行 ≈ 20KB+ 连续块),
+--   而落盘那一刻正是池子最紧的时候(第二次下发真机就是这么把 VM 打死的:
+--   `alloc 1184` 失败 → Lua VM exit)。
+--   to_poll 其实只读 base 的那七个标量(regs 一个都不用), 所以这里只解 header
+--   (200B 上下), 整份解码缓存随后可以直接放掉。
+function M.load_pull_head()
+    local v, why = kv_read(K_PULL)
+    if why or not v then return nil end
+    local h = dec_json(v)
+    if type(h) ~= "table" then return nil end
+    return {
+        baud = h.baud, databits = h.databits, stopbits = h.stopbits,
+        parity = h.parity, slave = h.slave, interval_ms = h.interval_ms,
+        timeout_ms = h.timeout_ms,
+    }
+end
+
 -- ds_infer 是否写过
 function M.infer_src() return (src_of(K_INFER)) end
 

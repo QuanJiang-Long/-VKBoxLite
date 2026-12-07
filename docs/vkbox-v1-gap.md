@@ -1076,7 +1076,61 @@ v15 改动：
 
 Lua **35/35 PASS**。
 
-### 15.8 平台侧还没打通的（诚实记录）
+### 15.8 v16：`semantic.apply` 原文 + 第二次下发把 VM 打死
+
+#### 15.8.1 `semantic.apply` 的原文（v14 起的全文日志终于用上了）
+
+```json
+{"protocolVersion":1,"requestId":"e8c75dbd…","bindingId":"84a53bf4-…",
+ "credentialVersion":3,"operation":"semantic.apply",
+ "issuedAt":1796630770,"expiresAt":1796631070,
+ "payload":{"generation":0,
+   "items":[{"nodeKey":"nk-1","points":[{"id":"A1","label":"A1","unit":""}, …60 个]}]}}
+```
+
+就是**平台侧的显示语义**（每个点的 `id / label / unit`）。设备侧**不需要改任何东西**：
+
+- 我们的遥测只发 `id + value + sampledAt + quality`（`vkboxlite.telemetry`），
+  `label/unit` 是平台自己的显示数据，设备上没有用武之地；
+- 更不能拿 `label` 去改 `row.name` —— `node.register` 是拿 `row.name` 当 `id` 报的，
+  改了就把下一次注册的点 id 改了，反而把平台的点映射搞坏。
+
+所以 v16 对这一帧的处理就是**回执**（`operation:"semantic.apply"`、`status:"applied"`，
+并把帧里的 `payload.generation` 在顶层和 payload 各带一份）。单测 6b 钉住
+"只回执、不许动设备状态"。
+
+#### 15.8.2 第二次下发把 Lua VM 打死（真机 16:01:23）
+
+v15 上第一次验证"重复性"（`release → takeover` 再推一次）时：
+
+```
+16:01:23.375  mqtt closing socket            ← 落盘前销毁 client ✔
+16:01:23.946  poll stopped                   ← 落盘前停轮询 ✔
+16:01:23.961  E/mem ... used 285688, alloc 1184   ← 连 1184B 都给不出
+16:01:23.978  Lua VM exit!! reboot in 15000ms     ← pcall 接不住, 直接重启
+```
+
+和第一次成功（v13 15:15:39）的区别：**设备已经带着 60 点真实数据轮询了三分半**
+（`round 38 ok=38`）。池子 `used 285688/307192` 还剩 21KB，但最大连续块连 1184B 都没有 ——
+LuatOS 分配器不合并相邻空闲块，这是"总量够 ≠ 拿得到"的老问题。
+
+v16 在落盘**之前**把这趟用不上的全放掉：
+
+| 放掉什么 | 大小 | 怎么放 |
+|---|---|---|
+| 报文原文 | 11KB | `on_frame` 解析完 `payload = nil` + `holder.payload = nil`（调用方那张表也别攥着） |
+| 缓存的注册报文 | 8KB | 落盘前 `invalidate_node_register()`（落盘后反正要重造） |
+| 采集缓存 | 60 行 + id 串 | `collector.clear_all()` —— `poll.stop()` 只清 poll 自己那份，dataCache 一直没人清（ctrl 注释里写着这条漏） |
+| 配置解码缓存 | 60 行 ≈ 24KB | base 改走新的 `cfgstore.load_pull_head()`：只解 header（200B），`to_poll` 本来也只读那七个标量 |
+
+#### 15.8.3 开机 `node.register rows=0` 的门槛写错了
+
+v15 给 `declared_rows()` 加的门槛是 `get_mode() == "platform"`，但**注册报文是在
+`switch_mode` 完成之前备好的**，那时 ctrl 记的还是 `idle` → 照样 `rows=0`
+（真机 15:58:02.774）。v16 去掉门槛：`node.register` 只在 platform 腿才发，
+所以"ds_pull 有行就用它"不会串到手动档。
+
+### 15.9 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。
