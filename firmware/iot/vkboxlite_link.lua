@@ -430,6 +430,12 @@ local function on_event(cli, event, data, payload)
 end
 
 local function open_session(b)
+    -- ⚠️ 2026-12-07: 建链就把预留块放掉 —— 下行报文只可能在连上之后来,
+    --   而"连上"这一刻设备侧正忙着(第一拍要发 node.register, 那一下要几十 KB
+    --   的零散分配)。预留块还占着的时候第一拍就 OOM(真机: alloc 8101),
+    --   node.register 一次性丢了 → 平台接管时 takenOver=0 → 平台不下发。
+    --   放掉之后池里就有了一块 40KB 的连续空间, 第一拍和下行报文都能用。
+    reserve_release()
     local mqtt = dep("mqtt", "mqtt")
     if not mqtt or type(mqtt.create) ~= "function" then
         return false, "mqtt 库不可用"

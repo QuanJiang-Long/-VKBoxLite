@@ -498,6 +498,7 @@ local lk = get_link()
 if not lk then return end
 if not lk.is_connected() then
 S.plat_conn = false
+S.registered = false
 return
 end
 local c = mqttcfg.load()
@@ -505,21 +506,30 @@ if not S.plat_conn then
 S.plat_conn = true
 S.last_pub = 0          -- 连上先发一份, 不用等 60s 闸门
 pubsched.changed("prop")
+end
 
 
 
 
 
+
+
+if not S.registered then
 local codec = get_codec()
 if codec then
 local rows = declared_rows()
 local rev = codec.revision(rows)
 local okr, errr = lk.publish_node_register(rows, rev)
-if not okr then
-log.warn("iot", "node.register 失败: " .. tostring(errr))
-else
+if okr then
+S.registered = true
 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
 " rows=" .. tostring(#rows))
+
+
+
+pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
+else
+log.warn("iot", "node.register 失败(下一拍重试): " .. tostring(errr))
 end
 end
 end

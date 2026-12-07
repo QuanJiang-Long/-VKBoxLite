@@ -498,6 +498,7 @@ local function platform_tick()
     if not lk then return end
     if not lk.is_connected() then
         S.plat_conn = false
+        S.registered = false
         return
     end
     local c = mqttcfg.load()
@@ -505,21 +506,30 @@ local function platform_tick()
         S.plat_conn = true
         S.last_pub = 0          -- 连上先发一份, 不用等 60s 闸门
         pubsched.changed("prop")
-        -- 连上平台后先报一次【节点清单】(node.register):
-        --   平台据此知道这台设备挂在哪个节点下(nodeKey)、有哪些点,
-        --   之后才会把配置下发过来。之前只在 ctrl 进档时调一次 hello,
-        --   而进档那一刻 MQTT 还没连上, 那次 hello 是静默失败的 ——
-        --   平台那边就一直不知道有这台设备。
+    end
+    -- 连上平台后报一次【节点清单】(node.register):
+    --   平台据此知道这台设备挂在哪个节点下(nodeKey)、有哪些点,
+    --   之后才会把配置下发过来。
+    -- ⚠️ 2026-12-07: 这里原来嵌在"plat_conn 刚置 true"的那一次里 ——
+    --   一次性。启动瞬间第一次 tick 正好赶上分配失败(池子被预留块占着,
+    --   "alloc 8101"), 于是这一发永远丢了 → 平台看不到点表 → 接管时
+    --   takenOver=0 → 平台【不下发】(死循环)。改成"没报成功就一直报"。
+    if not S.registered then
         local codec = get_codec()
         if codec then
             local rows = declared_rows()
             local rev = codec.revision(rows)
             local okr, errr = lk.publish_node_register(rows, rev)
-            if not okr then
-                log.warn("iot", "node.register 失败: " .. tostring(errr))
-            else
+            if okr then
+                S.registered = true
                 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
                     " rows=" .. tostring(#rows))
+                -- 报完就把【配置解码缓存】放掉: 它装的是整份配置的解码表 + 归一化
+                --   表(60 行二十几 KB), 而它缓存的正是刚才读的那份 —— 纯缓存,
+                --   留着就把池子顶住(真机: 注册完 max 连续块只剩 14K)。
+                pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
+            else
+                log.warn("iot", "node.register 失败(下一拍重试): " .. tostring(errr))
             end
         end
     end

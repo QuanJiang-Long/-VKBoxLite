@@ -430,6 +430,12 @@ end
 end
 
 local function open_session(b)
+
+
+
+
+
+reserve_release()
 local mqtt = dep("mqtt", "mqtt")
 if not mqtt or type(mqtt.create) ~= "function" then
 return false, "mqtt 库不可用"
