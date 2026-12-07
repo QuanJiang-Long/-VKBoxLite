@@ -724,10 +724,6 @@ if not ok then return M.reply("RET:FAIL:MODE:" .. tostring(msg)) end
 
 
 
-local oks, serr = pcall(cfgstore.save_sys, { boot_mode = v })
-if not oks or serr == false then
-log.warn("cmd", "切档后写 boot_mode 失败:", tostring(serr))
-end
 
 
 up_reset("W:MODE 切档")

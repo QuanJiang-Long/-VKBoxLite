@@ -53,8 +53,10 @@ local SLOT_POLL, SLOT_PULL = "poll", "pull"
 --      就没了; PC 那条 RET:CFG=OK 也得先写完串口。调用方负责等, 这里只管重启。
 --   2) fskv 再 save 一次 —— shards_save 提交后清残段只 fskv.set(k,""), 没 flush,
 --      不补这一下重启就白清了(fskv 大值块没腾出来)。
---   3) boot_mode 对齐到当前模式 —— 切档跟随(W:MODE)已经保证一致, 这里兜底:
---      老固件可能留下"运行 platform / 开机 idle", 那样重启完就不轮询了。
+--   3) boot_mode 对齐到当前模式 —— ⚠️ 2026-12-07 用户定的口径: 跟随【只在
+--      保存配置这一刻】发生(切档 W:MODE 不写 boot_mode, "运行 A、开机 B" 照旧
+--      可用)。因为保存后要软重启, 重启完必须还落在现在这个档, 所以这时才把
+--      boot_mode 对齐到当前模式 —— 没保存配置就完全按老逻辑走, 一个字节都不动。
 local want_reboot = false
 
 function M.arm_reboot() want_reboot = true end
@@ -71,7 +73,7 @@ function M.reboot_now(why)
         end
     end
     if fskv and fskv.save then pcall(fskv.save) end
-    log.info("apply", "保存后软重启: mode=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
+    log.info("apply", "保存后软重启: boot_mode 跟随=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
     if rtos and rtos.reboot then
         pcall(rtos.reboot)
     else

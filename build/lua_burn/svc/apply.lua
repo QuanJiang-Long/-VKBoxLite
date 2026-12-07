@@ -55,6 +55,8 @@ local SLOT_POLL, SLOT_PULL = "poll", "pull"
 
 
 
+
+
 local want_reboot = false
 
 function M.arm_reboot() want_reboot = true end
@@ -71,7 +73,7 @@ log.warn("apply", "软重启前写 boot_mode 失败:", tostring(err))
 end
 end
 if fskv and fskv.save then pcall(fskv.save) end
-log.info("apply", "保存后软重启: mode=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
+log.info("apply", "保存后软重启: boot_mode 跟随=" .. tostring(mode) .. " 原因=" .. tostring(why or ""))
 if rtos and rtos.reboot then
 pcall(rtos.reboot)
 else

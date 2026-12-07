@@ -1172,10 +1172,15 @@ v17：`declared_rows()` 先问 **poll 手里正在轮询的那份行**（`poll.g
 3. **boot_mode 对齐到当前模式** —— 切档跟随（下面）已经保证一致，`reboot_now()`
    再兜底写一次（老固件可能留下“运行 platform / 开机 idle”，那样重启完不轮询）。
 
-**开机默认模式跟随**：`W:MODE=<档>` 成功后同时写 `ds_sys.boot_mode = <档>`
-（manual→manual、platform→platform、idle→idle）。
-⚠️ 代价：`W:BOOTMODE` 保留，但“运行 A、开机 B”这种用法没了 —— 任何一次
-`W:MODE` 都会把 boot_mode 覆盖成当前档。
+**开机默认模式跟随（只在保存那一刻）**：用户 2026-12-07 定的口径 ——
+
+| 场景 | boot_mode | 软重启 |
+|---|---|---|
+| 只切档（`W:MODE=…`）、**没有保存配置** | **不动** —— 开机默认模式只由 `W:BOOTMODE` 单独设，“运行 A、开机 B” 照旧可用 | 不重启 |
+| **真的保存了配置**（手动 `W:CFG`/`W:CFINISH`，或平台 `config.apply` 落盘成功） | 重启**之前**把 `boot_mode` 写成**当前运行档**，保证重启完还落在现在这个档 | 重启一次 |
+
+实现：切档那条路一个字节都不改；跟随写在 `svc/apply.lua` 的 `reboot_now()` 里
+（只有 commit 成功才会走到），日志 `保存后软重启: boot_mode 跟随=<档>`。
 
 **其它**：
 - 自检（`W:APPLYTEST`）走的是同一条落盘路，会把重启置位，但它后面还要读

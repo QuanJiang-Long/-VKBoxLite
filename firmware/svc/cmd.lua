@@ -720,14 +720,10 @@ local function reg_cmds()
         -- 走下游拒掉, 不会翻译成 manual/platform。
         local ok, msg, cleared, notcleared = ctrl.switch_mode(v)
         if not ok then return M.reply("RET:FAIL:MODE:" .. tostring(msg)) end
-        -- ⚠️ 2026-12-07(用户定的方向): 开机默认模式【跟随】当前模式 ——
-        --   保存后要软重启一次, 重启完必须还落在现在这个档, 否则"手动存了表、
-        --   重启后却不轮询"。W:BOOTMODE 仍然保留(可以单独设), 但任何一次
-        --   W:MODE 都会把 boot_mode 覆盖成当前档。
-        local oks, serr = pcall(cfgstore.save_sys, { boot_mode = v })
-        if not oks or serr == false then
-            log.warn("cmd", "切档后写 boot_mode 失败:", tostring(serr))
-        end
+        -- ⚠️ 2026-12-07: 切档【不写】boot_mode —— 开机默认模式只由 W:BOOTMODE
+        --   单独设, "运行 A、开机 B" 照旧可用。跟随只发生在【保存配置那一刻】
+        --   (见 svc/apply.lua 的 reboot_now: 保存后要软重启, 重启完必须还落在
+        --   现在这个档, 所以那时才把 boot_mode 对齐到当前模式)。
         -- 切档成功 = 这 N 片要落的槽可能变了, 暂存会话直接作废(见 W:CSHARD)。
         --   切失败不动: 模式没变, 会话还成立
         up_reset("W:MODE 切档")
