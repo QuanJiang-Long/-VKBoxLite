@@ -517,19 +517,36 @@ local function platform_tick()
     if not S.registered then
         local codec = get_codec()
         if codec then
-            -- rows 只在【缓存里没有】时才需要 —— 而它要解码整份配置(24KB 的
-            -- 零散分配)。缓存里有就直接发, 别每拍重算(那正是把池子啃碎的元凶)。
-            local okr, errr = lk.publish_node_register(nil, nil)
-            if okr then
-                S.registered = true
-                log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
-                    " rows=" .. tostring(S.reg_rows or 0))
-                -- 报完就把【配置解码缓存】放掉: 它装的是整份配置的解码表 + 归一化
-                --   表(60 行二十几 KB), 而它缓存的正是刚才读的那份 —— 纯缓存,
-                --   留着就把池子顶住(真机: 注册完 max 连续块只剩 14K)。
-                pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
+            if not S.reg_ready then
+                -- 报文没备好(开机那次失败/配置是后写的): 每 30 秒重试造一次。
+                --   造一次要 ~30KB 零散分配(解码 24KB + payload 8KB + 信封 8KB),
+                --   绝不能每拍都试 —— 每失败一次就把池子啃掉一块。
+                local t = (os.time and os.time()) or 0
+                if (S.reg_try_at or 0) + 30 <= t then
+                    S.reg_try_at = t
+                    local rows = declared_rows()
+                    local pok, okp, errp = pcall(lk.prepare_node_register, rows,
+                        codec.revision(rows))
+                    if pok and okp and #rows > 0 then
+                        S.reg_ready = true
+                        S.reg_rows = #rows
+                        log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rows))
+                        pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
+                    else
+                        local why = pok and tostring(errp) or tostring(okp)
+                        log.warn("iot", "node.register 报文备制失败(30s 后再试): " .. why ..
+                            " rows=" .. tostring(#rows))
+                    end
+                end
             else
-                log.warn("iot", "node.register 失败(下一拍重试): " .. tostring(errr))
+                local okr, errr = lk.publish_node_register(nil, nil)
+                if okr then
+                    S.registered = true
+                    log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
+                        " rows=" .. tostring(S.reg_rows or 0))
+                else
+                    log.warn("iot", "node.register 发送失败(下一拍重试): " .. tostring(errr))
+                end
             end
         end
     end    if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
@@ -783,12 +800,22 @@ function M.set_manual(on, mode)
             local codecp = get_codec()
             if codecp then
                 local rowsp = declared_rows()
-                local okp, errp = lkp.prepare_node_register(rowsp, codecp.revision(rowsp))
-                if okp then
+                -- ⚠️ 2026-12-07: 这段必须 pcall —— v10 在真机上它抛了异常,
+                --   被 ctrl 的 pcall 整个吞掉, 连下面的 "lane -> " 日志都没打,
+                --   线上看不出任何线索(注册报文没备好, 平台只看到 rows=0)。
+                local pok, okp, errp = pcall(lkp.prepare_node_register, rowsp,
+                    codecp.revision(rowsp))
+                if pok and okp then
                     S.reg_rows = #rowsp
+                    S.reg_ready = (#rowsp > 0) or nil
                     log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rowsp))
+                    -- 造完就把配置解码缓存放掉(纯缓存, 24KB 左右), 给连上后的
+                    --   第一拍和下行报文腾地方
+                    pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
                 else
-                    log.warn("iot", "node.register 报文备制失败: " .. tostring(errp))
+                    local why = pok and tostring(errp) or tostring(okp)
+                    log.warn("iot", "node.register 报文备制失败(连上后再试): " .. why ..
+                        " rows=" .. tostring(#rowsp))
                 end
             end
         end
@@ -865,7 +892,10 @@ function M.hello()
         local lk = get_link()
         if not lk then return false, "vkboxlite_link 不可用" end
         local c = active_cfg()
-        local rows = c and c.regs or {}
+        -- ⚠️ 2026-12-07: 用 declared_rows() 而不是 active_cfg(): 平台档
+        --   active_cfg 读的是平台槽(常常空), 拿它去发就成了 rows=0 的空清单,
+        --   还会把缓存里那份好的覆盖掉。
+        local rows = declared_rows()
         local codec = get_codec()
         local rev = codec and codec.revision(rows) or ""
         local ok, err = lk.publish_node_register(rows, rev)

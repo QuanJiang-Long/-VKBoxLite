@@ -88,7 +88,10 @@ end
 
 
 
-do
+
+
+
+local function reserve_boot_take()
 local ok, n = reserve_take(RESERVE_N)
 if ok then
 log.info("vkboxlite", "预留块", n, "B 已占(下行报文进不来时的落点)")
@@ -558,6 +561,9 @@ local sys = dep("sys", "sys")
 if not sys or type(sys.taskInit) ~= "function" then
 return false, "sys 库不可用"
 end
+
+
+reserve_boot_take()
 S.want = true
 S.backoff = 1
 S.task = sys.taskInit(M._run)
@@ -719,29 +725,34 @@ end
 local REG = { rev = nil, envelope = nil }
 
 
+
+
 function M.prepare_node_register(rows, revision)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
-local payload = vkboxlite.payload_node_register({
+REG.rev = revision or b.revision or ""
+REG.envelope = vkboxlite.frame_node_register("node.register", {
+bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+}, {
 nodeKey = b.nodeKey,
 deviceName = b.nodeSn or b.nodeKey,
 commName = "rtu1",
 slaveAddr = tonumber(b.slave) or 1,
 rows = rows,
-revision = revision or b.revision or "",
+revision = REG.rev,
 })
-REG.rev = revision or b.revision or ""
-REG.envelope = vkboxlite.envelope("node.register", {
-bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
-}, payload)
 return true
 end
+
+
+
 
 
 function M.publish_node_register(rows, revision)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
 if not REG.envelope then
+if not rows or #rows == 0 then return false, "还没有备好的注册报文" end
 local ok, err = M.prepare_node_register(rows, revision)
 if not ok then return false, err end
 end

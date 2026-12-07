@@ -91,6 +91,43 @@ if selBody then
   end
 end
 
+-- node.register 报文: 造一次并缓存, 之后只重发(不重造)
+-- ⚠️ 2026-12-07: 真机 2026-12-07 v10: iot.set_manual 里造报文的代码抛了异常,
+--   被 ctrl 的 pcall 吞掉 -> set_manual 的尾巴(日志)没打, 注册报文也没备好,
+--   平台看到的是 rows=0。这里用 60 个点真造一遍, 把"造得出"钉住。
+local regRows = {}
+for i = 1, 60 do
+    regRows[i] = {
+        id = "A" .. i, name = "A" .. i, addr = i - 1, count = 1, dtype = "uint16",
+        alias = "A" .. i, unit = "", decimals = 0,
+    }
+end
+local pok, perr = pcall(function()
+    return link.prepare_node_register(regRows, "rev-1")
+end)
+ok(pok, "prepare_node_register 不抛异常")
+if pok then
+    ok(perr == true or perr == nil, "prepare_node_register 返回成功")
+    -- 缓存好了以后 publish 不该再重造: rows 传 nil 也得能发
+    local qok = pcall(function() return link.publish_node_register(nil, nil) end)
+    ok(qok, "publish_node_register 用缓存(rows=nil)不抛异常")
+end
+
+-- 一次拼包 frame_node_register 必须和 "payload + envelope" 逐字节一致:
+-- 平台收到的是同一份报文, 只是设备侧少了一次 8KB 的临时串
+do
+    local codec = require "iot/vkboxlite"
+    local ctx = { bindingId = "b-x", credentialVersion = 3, reqId = "r-1", now = 1765000000 }
+    local node = {
+        nodeKey = "nk-1", deviceName = "VL20261012001-1", commName = "rtu1",
+        slaveAddr = 1, rows = regRows, revision = "rev-1",
+    }
+    local twoStep = codec.envelope("node.register", ctx, codec.payload_node_register(node))
+    local oneShot = codec.frame_node_register("node.register", ctx, node)
+    eq(oneShot, twoStep, "frame_node_register 与 payload+envelope 逐字节一致")
+    ok(#oneShot > 7000, "60 点注册帧是 7KB 以上(真报文量级)")
+end
+
 -- 兼容 .local/pair_*.json 的字段名: url/secret/credentialVersion
 local alias = {
     url = "wss://dz.voltkun.com/mqtt", secret = "s-1",

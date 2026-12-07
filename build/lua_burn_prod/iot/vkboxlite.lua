@@ -389,6 +389,63 @@ return concat({
 end
 
 
+
+
+
+
+
+
+
+function M.frame_node_register(op, ctx, node)
+local rows = node.rows or {}
+local rev = node.revision or ""
+local slave = node.slaveAddr or 1
+local now = math.floor(ctx.now or os.time())
+local ttl = ctx.ttl or 300
+local p = {
+'{"protocolVersion":1,"requestId":', M.jstr(ctx.reqId or M.req_id(op, now)),
+',"bindingId":', M.jstr(ctx.bindingId),
+',"credentialVersion":', format("%d", ctx.credentialVersion or 1),
+',"operation":', M.jstr(op),
+',"issuedAt":', format("%d", now),
+',"expiresAt":', format("%d", now + ttl),
+',"payload":{"nodes":[{"nodeKey":', M.jstr(node.nodeKey),
+',"deviceName":', M.jstr(node.deviceName or node.nodeKey),
+',"endpoint":{"commName":', M.jstr(node.commName or "rtu1"),
+',"slaveAddr":', M.jstr(tostring(slave)), "}",
+',"source":"platform","owner":"platform","acquisition":"active"',
+',"capabilities":["telemetry","write"]',
+',"revision":', M.jstr(rev),
+',"model":{"tslName":', M.jstr(node.tslName or node.nodeKey),
+',"modelKey":', M.jstr(node.nodeKey),
+',"revision":', M.jstr(rev),
+',"properties":[',
+}
+for i = 1, #rows do
+local r = rows[i]
+local mbdt = DT2MB[r.dtype] or "ushort"
+if i > 1 then p[#p + 1] = "," end
+p[#p + 1] = '{"id":'
+p[#p + 1] = M.jstr(r.name)
+p[#p + 1] = ',"name":'
+p[#p + 1] = M.jstr(r.name)
+p[#p + 1] = ',"dataType":'
+p[#p + 1] = M.jstr(mbdt)
+p[#p + 1] = ',"modbus":{"slave":'
+p[#p + 1] = format("%d", slave)
+p[#p + 1] = ',"address":'
+p[#p + 1] = format("%d", r.addr)
+p[#p + 1] = ',"quantity":'
+p[#p + 1] = format("%d", r.count or 1)
+p[#p + 1] = ',"functionCode":3,"dataType":'
+p[#p + 1] = M.jstr(mbdt)
+p[#p + 1] = "}}"
+end
+p[#p + 1] = "]}}]}}"
+return concat(p)
+end
+
+
 function M.payload_node_register(node)
 local rows = node.rows or {}
 local rev = node.revision or ""

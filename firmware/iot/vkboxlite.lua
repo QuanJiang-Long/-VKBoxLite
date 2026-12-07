@@ -388,6 +388,63 @@ function M.payload_config_report(r)
     })
 end
 
+-- node.register 的【整帧】: envelope + payload 一次拼包。
+-- ⚠️ 2026-12-07(真机 60 点): 原来是 payload_node_register() 拼一个 8KB 串,
+--   envelope() 再包一层又拼一个 8KB 串 —— 峰值要 16KB 连续块, 而平台档开机的
+--   池子里常常拿不到(日志: E/mem alloc 8101 失败), 于是 node.register 永远
+--   发不出去, 平台一直看到 rows=0。现在把信封头、payload 头、60 行碎片、
+--   信封尾放进同一张 parts 表, 只 table.concat 一次(峰值 = 最终那一份)。
+--   ⚠️ 拼出来的字节必须和 "payload_node_register + envelope" 完全一致,
+--   单测里逐字节比对, 不许漂。
+function M.frame_node_register(op, ctx, node)
+    local rows = node.rows or {}
+    local rev = node.revision or ""
+    local slave = node.slaveAddr or 1
+    local now = math.floor(ctx.now or os.time())
+    local ttl = ctx.ttl or 300
+    local p = {
+        '{"protocolVersion":1,"requestId":', M.jstr(ctx.reqId or M.req_id(op, now)),
+        ',"bindingId":', M.jstr(ctx.bindingId),
+        ',"credentialVersion":', format("%d", ctx.credentialVersion or 1),
+        ',"operation":', M.jstr(op),
+        ',"issuedAt":', format("%d", now),
+        ',"expiresAt":', format("%d", now + ttl),
+        ',"payload":{"nodes":[{"nodeKey":', M.jstr(node.nodeKey),
+        ',"deviceName":', M.jstr(node.deviceName or node.nodeKey),
+        ',"endpoint":{"commName":', M.jstr(node.commName or "rtu1"),
+        ',"slaveAddr":', M.jstr(tostring(slave)), "}",
+        ',"source":"platform","owner":"platform","acquisition":"active"',
+        ',"capabilities":["telemetry","write"]',
+        ',"revision":', M.jstr(rev),
+        ',"model":{"tslName":', M.jstr(node.tslName or node.nodeKey),
+        ',"modelKey":', M.jstr(node.nodeKey),
+        ',"revision":', M.jstr(rev),
+        ',"properties":[',
+    }
+    for i = 1, #rows do
+        local r = rows[i]
+        local mbdt = DT2MB[r.dtype] or "ushort"
+        if i > 1 then p[#p + 1] = "," end
+        p[#p + 1] = '{"id":'
+        p[#p + 1] = M.jstr(r.name)
+        p[#p + 1] = ',"name":'
+        p[#p + 1] = M.jstr(r.name)
+        p[#p + 1] = ',"dataType":'
+        p[#p + 1] = M.jstr(mbdt)
+        p[#p + 1] = ',"modbus":{"slave":'
+        p[#p + 1] = format("%d", slave)
+        p[#p + 1] = ',"address":'
+        p[#p + 1] = format("%d", r.addr)
+        p[#p + 1] = ',"quantity":'
+        p[#p + 1] = format("%d", r.count or 1)
+        p[#p + 1] = ',"functionCode":3,"dataType":'
+        p[#p + 1] = M.jstr(mbdt)
+        p[#p + 1] = "}}"
+    end
+    p[#p + 1] = "]}}]}}"
+    return concat(p)
+end
+
 -- node.register: rows 是紧凑行数组; revision 由调用方算(内容哈希或版本号)
 function M.payload_node_register(node)
     local rows = node.rows or {}

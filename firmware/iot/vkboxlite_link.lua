@@ -86,9 +86,12 @@ local function reserve_refresh()
     reserve_release()
 end
 
--- 开机就占: platform 档启动时池子最干净(126K 已用), 这时候最容易拿到
---   一块 40KB 的连续空间。占不住就算了(不致命, 只是没有备用的落点)。
-do
+-- 占预留块。⚠️ 2026-12-07: 原来在【模块加载时】就占 —— 而 platform 档启动时,
+--   iot.set_manual 会先 require 本模块, 紧接着就要造 node.register 的报文
+--   (payload 8KB + 信封 8KB + 配置解码 24KB 的零散分配)。预留块先占走 40KB,
+--   造报文就更容易撞上"没有连续大块"。现在改成【start() 时才占】:
+--   set_manual 先造报文(池子最干净), pull_start 再 start() 占块、连平台。
+local function reserve_boot_take()
     local ok, n = reserve_take(RESERVE_N)
     if ok then
         log.info("vkboxlite", "预留块", n, "B 已占(下行报文进不来时的落点)")
@@ -558,6 +561,9 @@ function M.start()
     if not sys or type(sys.taskInit) ~= "function" then
         return false, "sys 库不可用"
     end
+    -- 连平台之前把预留块占上(池子这会儿还干净); open_session 建链时会放掉,
+    -- 让下行 11KB 报文和第一拍注册都有确定的大块可用
+    reserve_boot_take()
     S.want = true
     S.backoff = 1
     S.task = sys.taskInit(M._run)
@@ -719,29 +725,34 @@ end
 local REG = { rev = nil, envelope = nil }
 
 -- 造好并缓存(不发布)。开机/配置变了之后调。
+-- ⚠️ 2026-12-07: 用 frame_node_register 一次拼包(峰值只有最终那一份 8KB),
+--   不再 payload 8KB + 信封 8KB 两连发。
 function M.prepare_node_register(rows, revision)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
-    local payload = vkboxlite.payload_node_register({
+    REG.rev = revision or b.revision or ""
+    REG.envelope = vkboxlite.frame_node_register("node.register", {
+        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+    }, {
         nodeKey = b.nodeKey,
         deviceName = b.nodeSn or b.nodeKey,
         commName = "rtu1",
         slaveAddr = tonumber(b.slave) or 1,
         rows = rows,
-        revision = revision or b.revision or "",
+        revision = REG.rev,
     })
-    REG.rev = revision or b.revision or ""
-    REG.envelope = vkboxlite.envelope("node.register", {
-        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
-    }, payload)
     return true
 end
 
 -- 发布(用缓存好的那一份; 没缓存就现造 —— 兜底)
+-- ⚠️ 2026-12-07: 没缓存且没给 rows 时【直接失败】。原来会拿 rows=nil 现造,
+--   结果给平台发了一份 rows=0 的空清单(v10 真机就是这么发的), 平台接管
+--   takenOver=0 永远不下发, 而且这份空报文还会被当成缓存留着。
 function M.publish_node_register(rows, revision)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
     if not REG.envelope then
+        if not rows or #rows == 0 then return false, "还没有备好的注册报文" end
         local ok, err = M.prepare_node_register(rows, revision)
         if not ok then return false, err end
     end
