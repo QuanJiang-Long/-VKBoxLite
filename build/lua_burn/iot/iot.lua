@@ -172,6 +172,17 @@ end
 
 
 local function declared_rows()
+
+
+
+
+
+
+local pm = get_poll()
+if pm and pm.get_regs then
+local okr, r = pcall(pm.get_regs)
+if okr and type(r) == "table" and #r > 0 then return r end
+end
 local okq, cq = pcall(cfgstore.load_pull)
 if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
 local ac = active_cfg()

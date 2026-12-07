@@ -172,6 +172,17 @@ end
 --   这份报文只在 platform 腿才发(手动档不发 node.register), 所以"ds_pull
 --   有行就用它"不会串到手动档。
 local function declared_rows()
+    -- ⚠️ 2026-12-07 真机: 落盘之后链路层会把注册报文作废、下一拍重造 ——
+    --   而那一刻 cfg 的解码缓存【刚落盘就被放掉】, 走 load_pull() 等于冷解
+    --   一遍(60 行 ≈ 20KB+), 再加 8KB 报文就是 30KB, 真机每 30 秒重试都失败
+    --   (`node.register 报文备制失败(30s 后再试): not enough memory`)。
+    --   poll 手里本来就攥着正在轮询的那份行(落盘那条路是把归一化表直接交给
+    --   它的), 问它要【零分配】, 而且那才是"设备实际在采什么"。
+    local pm = get_poll()
+    if pm and pm.get_regs then
+        local okr, r = pcall(pm.get_regs)
+        if okr and type(r) == "table" and #r > 0 then return r end
+    end
     local okq, cq = pcall(cfgstore.load_pull)
     if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
     local ac = active_cfg()

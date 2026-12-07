@@ -1130,7 +1130,28 @@ v15 给 `declared_rows()` 加的门槛是 `get_mode() == "platform"`，但**注�
 （真机 15:58:02.774）。v16 去掉门槛：`node.register` 只在 platform 腿才发，
 所以"ds_pull 有行就用它"不会串到手动档。
 
-### 15.9 平台侧还没打通的（诚实记录）
+### 15.9 v17：落盘后注册报文重造失败（最后一个设备侧缺陷）
+
+v16 真机三条都过了（开机 `rows=60` / 第二次下发不崩 / `semantic.apply` 有回执），
+但落盘之后**注册报文重造一直失败**：
+
+```
+16:46:52.632  W/user.iot node.register 报文备制失败(30s 后再试): not enough memory rows=60
+16:48:23.484  W/user.iot node.register 报文备制失败(30s 后再试): not enough memory for buffer allocation rows=60
+```
+
+原因：链路层在落盘前把缓存的注册报文作废（v16 为了给落盘腾 8KB），下一拍要重造；
+而重造走 `declared_rows()` → `cfgstore.load_pull()` —— 那一刻 cfg 的解码缓存
+**刚落盘就被放掉**，等于冷解一遍（60 行 ≈ 20KB+），再加 8KB 报文就是 30KB。
+
+v17：`declared_rows()` 先问 **poll 手里正在轮询的那份行**（`poll.get_regs()`）——
+落盘那条路本来就是把归一化表直接交给 poll 的，问它要**零分配**，而且那才是
+"设备实际在采什么"。只有 poll 没在跑时才回落到 `load_pull()`。
+
+影响面（修之前）：平台改了点表（60 → 80）之后，设备会采 80 个点却一直报旧的 60 个，
+直到重启；而且每 30 秒一次失败分配会慢慢啃池子。
+
+### 15.10 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。
