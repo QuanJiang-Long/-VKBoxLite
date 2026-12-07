@@ -505,6 +505,17 @@ local function shards_save(k, t)
         if ost and ost ~= SHARD_R then old_dirty = true end
     end
 
+    -- ⚠️ 2026-12-07 真机: 上一份是"写一半"时, 那些残段是垃圾, 而每段还独占
+    --   一个 4K 块 —— 必须【先】清掉再写新的。放在动 header 之前: st≠r 的老
+    --   配置本来就读不出来, 没有任何可丢的东西。
+    --   15:13:18 就是没先清: `ds_pull.1 1557B false` —— 新配置第一片就因为
+    --   没块而失败, 而那时残段还占着 4 块。
+    if old_dirty then
+        M.stage = "shard.preclean"
+        for i = 1, SHARD_CLEAN_MAX do pcall(fskv.set, shard_key(k, i), "") end
+        old_n = 0
+    end
+
     -- 动 header 之前先确认"一段装得下"(段宽有上限, 不必先编出来量)。
     --   中途才失败会把 header 留在 st=w: 新配置不完整、旧配置读侧不认,
     --   设备等于没有可用配置(2026-11-17 真机 60 点就是这样)。宁可这里就
@@ -566,9 +577,10 @@ local function shards_save(k, t)
     --   残段不影响正确性, 但会白占 fskv 空间(每个 ≥256B 的段独占一个 4K
     --   block, 全片只有 14 个); 清失败也不该让保存失败。
     --   old_dirty: 上一份是"写一半", 段号上限不可信 → 扫到 SHARD_CLEAN_MAX。
+    --   (写之前已经先清过一遍, 这里的 old_n 已经是 0, 留着只是兜底)
     M.stage = "shard.clean"
     local hi = old_n
-    if old_dirty and old_dirty ~= SHARD_R and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
+    if old_dirty and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
     for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
     M.stage = ""
     return true
@@ -1108,8 +1120,15 @@ local function slot_clear(k, shard)
     local n = 0
     if shard then
         local h = dec_json(v)
-        local hn = h and shard_of(h)
+        -- ⚠️ 别写成 `local hn, hst = h and shard_of(h)`: Lua 的 and 只保留
+        --   一个返回值, hst 会永远是 nil(2026-12-07 单测当场抓到的 bug)。
+        local hn, hst
+        if h then hn, hst = shard_of(h) end
         if hn and hn > 0 then n = hn end
+        -- ⚠️ 2026-12-07: st≠r = 上一份"写一半", header 里的 n 是 0 ——
+        --   只按 n 清就清不掉它已经写进去的那几段(每段一个 4K 块, 永久泄漏)。
+        --   真机 W:CLRPULL 清完 ds_pull 之后块一点没腾出来, 就是这条。
+        if hst and hst ~= SHARD_R and n < SHARD_CLEAN_MAX then n = SHARD_CLEAN_MAX end
     end
     local sok, serr = pcall(fskv.set, k, "")
     if not sok then return false, "清不掉: " .. brief(serr) end

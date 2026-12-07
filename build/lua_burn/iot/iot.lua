@@ -488,6 +488,13 @@ local ok, err = apmod.commit(pc)
 if not ok then return false, tostring(err) end
 
 
+
+local lk2 = get_link()
+if lk2 and lk2.invalidate_node_register then pcall(lk2.invalidate_node_register) end
+S.registered = false
+S.reg_try_at = 0
+
+
 local rev = tonumber(parsed.baseRevision) or 0
 return true, nil, rev
 end

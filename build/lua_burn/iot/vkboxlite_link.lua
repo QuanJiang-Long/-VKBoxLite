@@ -392,8 +392,18 @@ end
 
 
 
+
+
+
 log.warn("vkboxlite", "下行帧未受理 op=" .. tostring(S.last_op)
 .. " len=" .. tostring(S.last_op_len) .. " head=" .. tostring(S.last_op_head))
+local n = #payload
+local i = 1
+while i <= n do
+log.warn("vkboxlite", string.format("未受理帧全文[%d-%d/%d] %s",
+i, math.min(i + 511, n), n, payload:sub(i, i + 511)))
+i = i + 512
+end
 return nil, nil, "ignore"
 end
 
@@ -783,6 +793,14 @@ end
 
 function M.node_register_ready() return REG.envelope ~= nil end
 function M.node_register_rows() return REG.rows_n or 0 end
+
+
+
+
+
+function M.invalidate_node_register()
+REG.envelope, REG.rows_n, REG.rev = nil, 0, nil
+end
 
 
 

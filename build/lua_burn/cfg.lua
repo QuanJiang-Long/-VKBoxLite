@@ -509,6 +509,17 @@ end
 
 
 
+
+if old_dirty then
+M.stage = "shard.preclean"
+for i = 1, SHARD_CLEAN_MAX do pcall(fskv.set, shard_key(k, i), "") end
+old_n = 0
+end
+
+
+
+
+
 M.stage = "shard.probe"
 local okb, berr = ensure_block(SHARD_MAX + 96)
 if not okb then
@@ -566,9 +577,10 @@ if not ok3 then return false, "分片提交失败: " .. tostring(err3) end
 
 
 
+
 M.stage = "shard.clean"
 local hi = old_n
-if old_dirty and old_dirty ~= SHARD_R and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
+if old_dirty and hi < SHARD_CLEAN_MAX then hi = SHARD_CLEAN_MAX end
 for i = n + 1, hi do pcall(fskv.set, shard_key(k, i), "") end
 M.stage = ""
 return true
@@ -1108,8 +1120,15 @@ if v == nil or v == "" then return false, nil end
 local n = 0
 if shard then
 local h = dec_json(v)
-local hn = h and shard_of(h)
+
+
+local hn, hst
+if h then hn, hst = shard_of(h) end
 if hn and hn > 0 then n = hn end
+
+
+
+if hst and hst ~= SHARD_R and n < SHARD_CLEAN_MAX then n = SHARD_CLEAN_MAX end
 end
 local sok, serr = pcall(fskv.set, k, "")
 if not sok then return false, "清不掉: " .. brief(serr) end

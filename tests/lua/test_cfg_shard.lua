@@ -31,6 +31,7 @@ local GETS = 0          -- fskv.get 被调了几次(验"存完读回不再重解
 local LIMIT = math.huge -- 模拟"当前还能切出多大的连续块"; 现场最坏 = 2048
 local PEAK = 0          -- 本用例内成功分配过的最大尺寸(= 真机上的 alloc 请求)
 local COMMIT_FAIL = false
+local BIG_LIMIT = nil   -- 大值块预算(值 >=256B 的键数上限); nil = 不限
 
 -- ===== 一次"分配": 超上限就抛, 和 C 层那句一模一样 =====
 local function alloc(s)
@@ -197,6 +198,16 @@ package.preload['fskv'] = function()
       if type(v) ~= 'string' then return false end
       if #v > FSKV_MAX then return false end -- 超限: 只返 false, 不抛
       if #v > LIMIT then error('not enough memory for buffer allocation') end
+      -- 大值块预算: 值 >=256B 每个独占一个 4K block, 全片只有 14 个。
+      --   BIG_LIMIT 打开时, 已占用的大值键数到了上限就拒写(返 false 不抛)
+      --   —— 真机 2026-12-07 15:13:18 就是这个现象(`ds_pull.1 1557B false`)。
+      if BIG_LIMIT and #v >= 256 then
+        local used = 0
+        for kk, vv in pairs(store) do
+          if kk ~= k and type(vv) == 'string' and #vv >= 256 then used = used + 1 end
+        end
+        if used >= BIG_LIMIT then return false end
+      end
       store[k] = v
       return true
     end,
@@ -239,6 +250,7 @@ end
 local function fresh()
   for k in pairs(store) do store[k] = nil end
   PEAK, LIMIT, COMMIT_FAIL = 0, math.huge, false
+  BIG_LIMIT = nil
   set_log = {}
   GETS = 0
   return dofile('firmware/cfg.lua')
@@ -651,6 +663,62 @@ do
   eq(stale, 0, 'st=w 留下的残段全清掉了(每段都是一个 4K 块)')
   local c = cfg.load_pull()
   eq(c and #c.regs or -1, 4, '读回来是 4 行(残段没混进来)')
+end
+
+-- ===== 14) 块预算顶死时, 写一半留下的残段必须【先】清掉 (2026-12-07 真机) =====
+-- 真机 15:13:18: ds_pull 上一份是"写一半"(header st=w, n=0) 却已经占了 3 段
+--   = 3 个 4K 块, 新配置第一片就 `fskv.set 拒写(1557B): false`。
+--   残段只在【提交之后】清 → 写的时候块已经被它们占着, 永远存不进去。
+--   现在 st≠r 时先清(那几段本来就是读不出来的垃圾), 再写新的。
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  -- ds_poll 正常存一份(3 段 = 3 块)
+  eq(cfg.save_poll({ slave = 1, regs = rows_short(60, 1) }), true, 'ds_poll 存得下')
+  -- ds_pull 造一份"写一半": 头 st=w + 若干段
+  set_log = {}
+  COMMIT_FAIL = true
+  cfg.save_pull({ slave = 1, regs = rows_short(60, 1) })
+  COMMIT_FAIL = false
+  local seg_bad = keys_of('ds_pull')
+  if seg_bad < 2 then
+    print(string.format('FAIL: 半成品只留下 %d 段, 前提没造出来', seg_bad)); fails = fails + 1
+  end
+  -- 预算卡死在"当前已占用的大值键数": 不先清残段就一片都写不进去
+  local used = 0
+  for _, v in pairs(store) do
+    if type(v) == 'string' and #v >= 256 then used = used + 1 end
+  end
+  BIG_LIMIT = used
+  set_log = {}
+  local ok, err = cfg.save_pull({ slave = 1, regs = rows_short(60, 1) })
+  BIG_LIMIT = nil
+  eq(ok, true, '块预算顶死时也存得下(残段先清): ' .. tostring(err))
+  local c = cfg.load_pull()
+  eq(c and #c.regs or -1, 60, '60 行原样读回')
+end
+
+-- ===== 15) W:CLRPULL 清槽时, "写一半"的残段也要清 (2026-12-07 真机) =====
+-- slot_clear 原来只按 header 里的 n 清, 而写一半的 header n=0 → 那几段
+--   一个块都腾不出来(真机: 清完 ds_pull 块数没变, 下一帧还是拒写)。
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  set_log = {}
+  COMMIT_FAIL = true
+  cfg.save_pull({ slave = 1, regs = rows_short(60, 1) })
+  COMMIT_FAIL = false
+  local seg_bad = keys_of('ds_pull')
+  if seg_bad < 2 then
+    print(string.format('FAIL: 半成品只留下 %d 段, 前提没造出来', seg_bad)); fails = fails + 1
+  end
+  local ok = cfg.clear_pull()
+  eq(ok, true, 'clear_pull 成功')
+  local left = 0
+  for k, v in pairs(store) do
+    if v ~= '' and k:sub(1, 8) == 'ds_pull.' then left = left + 1 end
+  end
+  eq(left, 0, '写一半留下的残段全清掉了(每段一个 4K 块)')
 end
 
 if fails > 0 then

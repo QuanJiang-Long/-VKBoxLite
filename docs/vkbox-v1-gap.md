@@ -1014,3 +1014,47 @@ v13 在 `M._run()` 里落盘之后（成或败）丢一次 cfg 解码缓存 + `c
 实测仍会被设备抢先（06:16:45.455 连上 → .532 就被关），所以**更可靠的是设备自己说**：
 v13 起 `R:BIND` 直接给 `last_op / last_op_len / last_op_head`。
 
+### 15.6 v14：v13 上真机之后又挖出来的四条
+
+v13 烧上去之后 60 点 `config.apply` **落盘成功、轮询起来了**
+（`poll started(pull), regs=60`，485 上每 5s 一帧 `01 03 00 00 00 3c 45 db`）。
+同时暴露了下面四条，v14 一起改：
+
+1. **落盘之后还在重发开机缓存的 `node.register`**（真机：落盘 60 点之后设备仍报
+   `rows=0`，平台看到的是"这台设备一个点都没有"）。
+   `vkboxlite_link.invalidate_node_register()` + `iot` 里清 `S.registered` /
+   `S.reg_try_at`，下一拍重造重发。
+2. **不认的下行命令把全文打进日志**（按 512B 分段，`未受理帧全文[i-j/n] …`）。
+   `R:BIND` 只给前 160 字节，而不认的命令恰恰要看到全文才知道怎么接。
+   平台那帧的真名是 **`semantic.apply`**（2484B），v13 之前连名字都拿不到。
+3. **块预算顶死时，残段必须【先】清再写**。15:13:18 `ds_pull.1 1557B false`：
+   上一份是"写一半"（header `st=w`、`n=0`）却已占了 3 段 = 3 个 4K 块，
+   而残段原来只在提交**之后**清 → 写的时候块已经被占着，第一片就拒写。
+   现在 `st≠r` 时先扫到 `SHARD_CLEAN_MAX` 清掉再写。
+4. **`slot_clear` 里一个 Lua 陷阱**：`local hn, hst = h and shard_of(h)` ——
+   `and` 只保留一个返回值，`hst` 永远是 nil，于是"写一半"的残段一个块都清不掉
+   （真机 `W:CLRPULL` 清完块数没变）。单测 15) 当场抓到的。
+
+单测新增：`12)` 段数压在块预算里（60 点 ≤3 段 / 128 点 ≤6 段 / 两槽 ≤8 段）、
+`13)` 写一半失败的残段必须回收、`14)` 块预算顶死时也存得下（mock fskv 加了
+"大值键数上限"）、`15)` `clear_pull` 也要清残段。
+
+### 15.7 平台侧还没打通的（诚实记录）
+
+- **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
+  `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。
+  试过的回执形状（PC 用设备凭据发 `.../result`）：
+  `semantic.apply` 回执、`config.apply` 回执、顶层与 payload 各带
+  `generation / ackedGeneration / lastAckedGeneration / appliedGeneration / syncGeneration`
+  的"全家桶"，平台**一个字段都不认**。
+  重新 `node.register`（owner=platform + 60 点）也不动。
+  对照：平台上 `in_sync` 的三个网关（2028 / 21 / 6）节点都是
+  `owner=null / unowned=N / syncState=null` —— 也就是"平台没拥有任何点"才算同步。
+  **旧设备（网关 2027，产品 185）同样卡在 `pending_remote`**，
+  所以这更像平台侧的回执路径没实现/没接上，而不是我们少发了一个字段。
+- `semantic.apply`（2484B）设备还不认（v14 只把全文打进日志，等看过原文再接）。
+- `POST /devcom/gateway/forceConfigSync/{sn}` 对 `$vkbox/v1` 这条链路不发任何帧
+  （只在 `configSyncStatus` 里留一条 `hello-…` 的 pending/timeout）。
+- 485 总线上没接从机 → `Rx timeout … Rx n=0`，没有真实数据可上报（外部条件）。
+- 网关级物模型/上报服务仍为空（`GET /devcom/gateway-config/5` 无 configId）。
+

@@ -486,6 +486,13 @@ local function platform_on_apply(parsed)
     end
     local ok, err = apmod.commit(pc)
     if not ok then return false, tostring(err) end
+    -- ⚠️ 2026-12-07: 落盘之后采集面变了, 链路层缓存的那份 node.register
+    --   立刻作废, 并让下一拍重造+重发 —— 否则平台看到的还是落盘前那份
+    --   (真机: 落盘 60 点之后设备仍在报 rows=0)。
+    local lk2 = get_link()
+    if lk2 and lk2.invalidate_node_register then pcall(lk2.invalidate_node_register) end
+    S.registered = false
+    S.reg_try_at = 0
     -- 平台对账用的版本号: 用下发包里的 baseRevision(与探针实测一致),
     -- 不是内容哈希 —— 平台 publish-status 认的是这个数字。
     local rev = tonumber(parsed.baseRevision) or 0

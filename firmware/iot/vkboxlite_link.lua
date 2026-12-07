@@ -392,8 +392,18 @@ function M.on_frame(topic, payload)
 
     -- 不认的命令: 以前这里一声不吭 —— 平台发了什么、为什么没反应, 现场
     --   只能从 rx 计数反推(2026-12-07 那帧"语义覆盖"就是这么拖住的)。
+    --   现在不但记 last_op(给 R:BIND), 还把【全文】按 512B 一段打进日志:
+    --   R:BIND 只给前 160 字节, 而不认的命令恰恰要看到全文才知道该怎么接
+    --   (2026-12-07 现场就是因为拿不到全文, 只能靠 PC 抢连接抓包, 抢不过)。
     log.warn("vkboxlite", "下行帧未受理 op=" .. tostring(S.last_op)
         .. " len=" .. tostring(S.last_op_len) .. " head=" .. tostring(S.last_op_head))
+    local n = #payload
+    local i = 1
+    while i <= n do
+        log.warn("vkboxlite", string.format("未受理帧全文[%d-%d/%d] %s",
+            i, math.min(i + 511, n), n, payload:sub(i, i + 511)))
+        i = i + 512
+    end
     return nil, nil, "ignore"
 end
 
@@ -783,6 +793,14 @@ end
 --   报文一次都没发出去)。
 function M.node_register_ready() return REG.envelope ~= nil end
 function M.node_register_rows() return REG.rows_n or 0 end
+
+-- 把缓存的注册报文作废 —— 采集面变了就得重造。
+-- ⚠️ 2026-12-07 真机: 平台 config.apply 落盘成功之后, 设备还在重发开机
+--   缓存的那份注册报文(rows=0), 平台看到的永远是"这台设备一个点都没有"。
+--   调用方(iot)同时要把自己的 S.registered 清掉, 下一拍才会重造+重发。
+function M.invalidate_node_register()
+    REG.envelope, REG.rows_n, REG.rev = nil, 0, nil
+end
 
 -- 发布(用缓存好的那一份; 没缓存就现造 —— 兜底)
 -- ⚠️ 2026-12-07: 没缓存且没给 rows 时【直接失败】。原来会拿 rows=nil 现造,
