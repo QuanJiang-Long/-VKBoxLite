@@ -875,8 +875,17 @@ function M.normalize_poll(c, inplace)
         local cnt = #regs
         for i, r in ipairs(regs) do
             local nr, err = normalize_reg(r, inplace)
-            if not nr then return nil, err end
-            if kept > cfg.MAX_REGS then return nil, "too many regs" end
+            if not nr then
+                -- ⚠️ 2026-12-07: inplace 路径到这里已经把 c 的键全清了, 直接
+                --   return 会把调用方那张表留成【没有 regs 的半份】—— 下游
+                --   load_* 命中缓存就读到 0 行(真机就是"配置在, 轮询 0 行")。
+                if inplace then out.regs = regs end
+                return nil, err
+            end
+            if kept > cfg.MAX_REGS then
+                if inplace then out.regs = regs end
+                return nil, "too many regs"
+            end
             -- 同 addr 只留首条。平台的 properties 实测会把同一属性发两遍
             -- (2026-10-08 日志: skipped 里 reg_100/reg_250 各出现两次),
             -- 原样存进重复项, 切 pollpull 后同一帧重复读, 白占总线时间

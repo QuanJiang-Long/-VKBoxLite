@@ -163,7 +163,16 @@ end
 
 
 
+
+
+
+
 local function declared_rows()
+local m = get_mode()
+if m == "platform" or m == "pollpull" then
+local okq, cq = pcall(cfgstore.load_pull)
+if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
+end
 local ac = active_cfg()
 local rows = (ac and ac.regs) or {}
 if #rows > 0 then return rows end

@@ -78,7 +78,15 @@ local SWITCH_DELAY_MS = 50
 
 
 
-local SLOT = { manual = "poll", platform = "pull" }
+
+
+
+
+
+
+
+local SLOT_POLL, SLOT_PULL = "poll", "pull"
+local SLOT = { manual = SLOT_POLL, platform = SLOT_PULL }
 
 
 

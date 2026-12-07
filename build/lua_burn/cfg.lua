@@ -875,8 +875,17 @@ if is_list then
 local cnt = #regs
 for i, r in ipairs(regs) do
 local nr, err = normalize_reg(r, inplace)
-if not nr then return nil, err end
-if kept > cfg.MAX_REGS then return nil, "too many regs" end
+if not nr then
+
+
+
+if inplace then out.regs = regs end
+return nil, err
+end
+if kept > cfg.MAX_REGS then
+if inplace then out.regs = regs end
+return nil, "too many regs"
+end
 
 
 

@@ -163,7 +163,16 @@ end
 --   平台要先看到这台设备"有哪 60 个点"才会接管并下发。
 -- 现在: 平台槽有就用平台的(那是平台自己给的), 没有就报【设备自己的采集面】
 --   (ds_poll —— 用户手配的那份)。两者一致时没有差别。
+-- ⚠️ 2026-12-07 真机: 开机那一刻 poll 还没起来(active_cfg() 是空的), 而
+--   注册报文恰恰是在 poll 起来【之前】备好的 —— 只看 active_cfg/ds_poll
+--   就会报 rows=0(真机 15:35:56.641 `node.register 报文已备好 rows=0`,
+--   而那时 ds_pull 里 60 行明明在)。所以 platform 档先读 ds_pull。
 local function declared_rows()
+    local m = get_mode()
+    if m == "platform" or m == "pollpull" then
+        local okq, cq = pcall(cfgstore.load_pull)
+        if okq and cq and cq.regs and #cq.regs > 0 then return cq.regs end
+    end
     local ac = active_cfg()
     local rows = (ac and ac.regs) or {}
     if #rows > 0 then return rows end

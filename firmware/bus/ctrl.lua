@@ -78,7 +78,15 @@ local SWITCH_DELAY_MS = 50
 -- 运行模式 -> poll 配置槽(manual=手配 / platform=平台拉取)。MQTT 手动档跟着反着走:
 -- 手动配置用手动档, 拉取配置必须用自动档(hello 应答走 config/get, 手动档不订)
 -- "poll"/"pollpull" 是历史别名 (老 fskv 软切可能返回), 用 alias 处理
-local SLOT = { manual = "poll", platform = "pull" }
+-- ⚠️ 2026-12-07 真机: 下面 switch_mode 里用的是 `slot == SLOT_PULL`, 而
+--   SLOT_PULL 在本文件【从来没定义过】(它只是 svc/apply.lua / svc/cmd.lua
+--   里的 local) —— 读的是 nil 全局, 那个比较恒为 false, 于是 platform 档
+--   开机也一直去读【手动槽 ds_poll】。真机表现: ds_pull 里 60 点落得好好的,
+--   has_pull_cfg() 也说有, 轮询却 `started(pull), regs=0`(ds_poll 是空的);
+--   两槽都有配置时更糟 —— platform 档会去采手动档的点。
+--   这里把两个常量真正定义出来, SLOT 表也用它们, 少一处字面量。
+local SLOT_POLL, SLOT_PULL = "poll", "pull"
+local SLOT = { manual = SLOT_POLL, platform = SLOT_PULL }
 -- 记录 3: 删 MODE_ALIAS (历史别名映射)。项目测试阶段, 无老 fskv 兼容需求,
 -- 老命令 W:MODE=poll/pollpull 现在直接被 normalize_sys 报 bad boot_mode。
 -- SLOT 表保留: 内部映射 manual→"poll" 槽 / platform→"pull" 槽, 是 cfgstore API。

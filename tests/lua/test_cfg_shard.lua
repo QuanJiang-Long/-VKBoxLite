@@ -721,6 +721,36 @@ do
   eq(left, 0, '写一半留下的残段全清掉了(每段一个 4K 块)')
 end
 
+-- ===== 16) 归一化必须幂等; inplace 失败不许把表留成"没有 regs" (2026-12-07) =====
+-- 现场: ctrl 开机路径是 load_pull() 之后再 normalize_poll(cfg, true) 跑第二遍。
+--   而 normalize_poll 的 inplace 实现【先把 c 的键全清空】, out.regs 只在最后
+--   一行才写回 —— 中途任何一步失败, 调用方那张表就变成"没有 regs 的半份",
+--   下游 load_* 命中缓存直接读到 0 行(真机: 配置在, 轮询 0 行)。
+--   现在: ① 幂等(已归一化的表再跑一遍不许丢行) ② 失败时把 regs 放回去。
+do
+  local cfg = fresh()
+  LIMIT = 2048
+  local rows_in = {}
+  for i = 1, 60 do
+    rows_in[i] = { addr = i - 1, count = 1, dtype = 'uint16', name = 'A' .. i, alias = 'A' .. i }
+  end
+  eq(cfg.save_pull({ slave = 1, baud = 9600, interval_ms = 5000, timeout_ms = 500, regs = rows_in }), true, '存 60 点')
+  local c = cfg.load_pull()
+  eq(c and #(c.regs or {}) or -1, 60, '读回 60 行')
+  local n, err = cfg.normalize_poll(c, true)
+  eq(n and #(n.regs or {}) or -1, 60, '已归一化的表再归一化一遍: 60 行还在(幂等), err=' .. tostring(err))
+  eq(cfg.load_pull() and #(cfg.load_pull().regs or {}) or -1, 60, '再 load_pull 还是 60 行')
+
+  -- inplace 失败: 第 2 行 dtype 非法
+  local t = { slave = 1, baud = 9600, interval_ms = 5000, timeout_ms = 500,
+              regs = { { addr = 0, count = 1, dtype = 'uint16', name = 'A1', alias = 'A1' },
+                       { addr = 1, count = 1, dtype = 'nope',   name = 'B1', alias = 'B1' } } }
+  local n2, err2 = cfg.normalize_poll(t, true)
+  eq(n2, nil, '非法行必须判失败: ' .. tostring(err2))
+  eq(type(t.regs), 'table', 'inplace 失败后表里还得有 regs(不能留成半份)')
+  eq(#t.regs, 2, 'regs 原样还在')
+end
+
 if fails > 0 then
   print(string.format('FAIL: %d 个断言不过', fails))
   os.exit(1)

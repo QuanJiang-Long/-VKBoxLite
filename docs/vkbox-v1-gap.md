@@ -1039,7 +1039,44 @@ v13 烧上去之后 60 点 `config.apply` **落盘成功、轮询起来了**
 `13)` 写一半失败的残段必须回收、`14)` 块预算顶死时也存得下（mock fskv 加了
 "大值键数上限"）、`15)` `clear_pull` 也要清残段。
 
-### 15.7 平台侧还没打通的（诚实记录）
+### 15.7 v15：重启后"配置在、轮询 0 行"的真凶是 `SLOT_PULL` 没定义
+
+v14 烧上去之后出现了一个更要命的现象：**ds_pull 里 60 行落得好好的
+（`R:CFG` 逐行读得出来），`has_pull_cfg()` 也说有，开机却是
+`poll started(pull), regs=0`，连 `node.register` 都报 `rows=0`。**
+
+排查顺序（每一步都留了证据）：
+
+1. `shards_load` 对"header 说有 N 段但段没了"会明确报 `分片不全` —— 日志里没有 ⇒ 读得到行；
+2. `R:CFG` 把 60 行（addr 0..59 / uint16 / name+alias A1…A60）逐行打出来了 ⇒ **配置扛住了重启**；
+3. 模拟器里照 ctrl 的开机路径复现（`load_pull()` → `normalize_poll(cfg, true)`）是好的 ⇒ 不是归一化；
+4. 最后在 `bus/ctrl.lua` 里看到 `slot == SLOT_PULL` —— **而 `SLOT_PULL` 在 ctrl 里从来没定义过**
+   （它只是 `svc/apply.lua` / `svc/cmd.lua` 里的 local）。Lua 读未定义全局不报错、拿到 nil，
+   那个比较恒为 false，于是 **platform 档开机一直去读手动槽 `ds_poll`**。
+
+真机表现分两种：
+
+- `ds_poll` 空、`ds_pull` 有 60 点（就是这次）→ `has_pull_cfg()` 为真但轮询起来 0 行；
+- 两槽都有配置 → **platform 档会去采手动档的点**（更坏：采的根本不是平台给的表）。
+
+v15 改动：
+
+1. `bus/ctrl.lua`：真正定义 `SLOT_POLL / SLOT_PULL`，`SLOT` 表也用这两个常量。
+2. `iot.lua` 的 `declared_rows()`：platform 档**先读 ds_pull**。原来只看
+   `active_cfg()` + `load_poll()`，而注册报文是在 poll 起来【之前】备好的，
+   开机那一刻 `active_cfg()` 还是空的 → 必报 `rows=0`。
+3. `cfg.lua` 的 `normalize_poll(c, inplace=true)`：中途失败时把 `regs` 放回去。
+   原来它先把 `c` 的键全清空、`out.regs` 只在最后一行才写回，任何一步失败都会把
+   调用方那张表留成"没有 regs 的半份"，下游 `load_*` 命中缓存就读到 0 行。
+4. 新单测 `tests/lua/test_globals_lint.lua`：**未定义全局静态检查**
+   （`luac -p -l` 捞 `GETGLOBAL`，比白名单）。带自检 —— 故意造一个未定义全局，
+   抓不到就判这条测试失败，免得它悄悄变成"永远绿"。这类 bug 编译期运行期都不报错，
+   只能静态抓。`bus/mbus.lua` 是 5.3 语法、luac 5.1 解析不了，会被跳过并在输出里写明。
+5. `test_cfg_shard.lua` 加 16)：归一化必须幂等 + inplace 失败不许把表弄成没有 regs。
+
+Lua **35/35 PASS**。
+
+### 15.8 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。
