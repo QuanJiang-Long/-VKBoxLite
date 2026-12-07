@@ -1189,7 +1189,22 @@ v17：`declared_rows()` 先问 **poll 手里正在轮询的那份行**（`poll.g
   改成 `waitDeviceBack()` —— 轮询重开串口 + `R:INFO` 探活，45s 上限，
   通了再回读；期间不抛异常（保存本身已经成功）。前端 61/61 PASS。
 
-### 15.12 平台侧还没打通的（诚实记录）
+### 15.12 v19：v18 真机两处漏网
+
+v18 真机 18:18 那次“再推一次”整条链是通的（落盘 → `boot_mode 跟随=platform`
+→ 1.8s 软重启 → 起来 `rows=60` + 轮询继续），但暴露两处：
+
+1. **回执没发出去就重启了**（真机 18:18:05.822 落盘 → 18:18:05.901 重启，
+   间隔 79ms）。`_run` 在落盘那一轮返回后立刻 `reboot_now()`，而回执
+   `S.pending_result` 还在 RAM 里、下一轮重连才会 publish → 平台永远收不到。
+   v19：`_run` 里加 `and not S.pending_result` —— 还有欠账就不重启，
+   等重连后那轮把“回执 + `config.report`”都发完（`run_once` 里已经留了 2s）再重启。
+2. **轻量层的 `W:CFG` 不重启**。它走 `cfgstore.save_poll_norm`，不经过
+   `svc/apply.commit`，所以“保存后软重启”没置位 —— 而命令层进不来时它就是
+   唯一的手动保存入口。v19：保存成功后 `arm_reboot()` + 延迟 1.5s 调
+   `apply.reboot_now()`（复用同一份实现，不另写）。
+
+### 15.13 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。

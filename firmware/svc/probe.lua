@@ -198,6 +198,22 @@ function M.set_cfg(payload)
     --   表留在堆上, 后面的下发就放不下了
     if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
     M.make_room()
+    -- ⚠️ 2026-12-07(用户定的方向): 保存后软重启一次 —— 口径必须和 svc/apply
+    --   那条一样。这条轻量路在命令层进不来时就是唯一的手动保存入口, 不能
+    --   "存了不重启"(那样池子还是碎的, 下一次保存照样撞)。
+    --   复用 svc/apply 的 reboot_now(boot_mode 跟随 + fskv.save + rtos.reboot),
+    --   不在这里另写一份。应答先返回, 延迟 1.5s 让串口把这条写完。
+    local okr, ap = pcall(require, "svc/apply")
+    if okr and ap and ap.arm_reboot and ap.reboot_now then
+        pcall(ap.arm_reboot)
+        local sys = util.try("sys")
+        if sys and sys.taskInit then
+            sys.taskInit(function()
+                if sys.wait then sys.wait(1500) end
+                ap.reboot_now("手动 W:CFG 保存(轻量层)")
+            end)
+        end
+    end
     return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
 end
 

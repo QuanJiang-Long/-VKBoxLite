@@ -627,8 +627,10 @@ if not S.want then break end
 
 
 
+
+
 local ap = dep("apply", "svc/apply")
-if ap and ap.reboot_armed and ap.reboot_armed() then
+if ap and ap.reboot_armed and ap.reboot_armed() and not S.pending_result then
 ap.reboot_now("平台 config.apply 落盘后")
 end
 if ok then

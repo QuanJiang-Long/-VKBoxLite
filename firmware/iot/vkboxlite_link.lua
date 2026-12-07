@@ -624,11 +624,13 @@ function M._run()
                     .. tostring(math.floor(collectgarbage("count"))) .. "K")
             end
             if not S.want then break end
-            -- ⚠️ 2026-12-07(用户定的方向): 保存后软重启。run_once 已经在
-            --   "回执 + config.report 都 publish 完"之后才返回 true, 所以这里
-            --   可以放心重启(见 run_once 里那段注释)。
+            -- ⚠️ 2026-12-07(用户定的方向): 保存后软重启 —— 但【回执必须先发出去】。
+            --   落盘那一轮 run_once 是带着 S.pending_result 返回的(回执还在
+            --   RAM 里), 下一轮重连才会把它 publish 出去。所以这里必须看
+            --   pending_result: 还有欠账就【不重启】, 等下一轮发完再重启。
+            --   (v18 真机 18:18:05 踩过: 落盘后 79ms 就重启了, 回执丢了。)
             local ap = dep("apply", "svc/apply")
-            if ap and ap.reboot_armed and ap.reboot_armed() then
+            if ap and ap.reboot_armed and ap.reboot_armed() and not S.pending_result then
                 ap.reboot_now("平台 config.apply 落盘后")
             end
             if ok then

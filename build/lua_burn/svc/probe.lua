@@ -198,6 +198,22 @@ if not a1 then return "RET:FAIL:CFG:" .. tostring(a2) end
 
 if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
 M.make_room()
+
+
+
+
+
+local okr, ap = pcall(require, "svc/apply")
+if okr and ap and ap.arm_reboot and ap.reboot_now then
+pcall(ap.arm_reboot)
+local sys = util.try("sys")
+if sys and sys.taskInit then
+sys.taskInit(function()
+if sys.wait then sys.wait(1500) end
+ap.reboot_now("手动 W:CFG 保存(轻量层)")
+end)
+end
+end
 return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
 end
 
