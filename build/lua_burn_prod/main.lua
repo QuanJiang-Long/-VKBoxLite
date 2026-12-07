@@ -7,7 +7,7 @@
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-07-vkbox-v7"
+BUILD_ID = "2026-12-07-vkbox-v8"
 
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -325,7 +325,8 @@ end
 
 
 if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
-or line == "W:CLRPULL" or line:match("^W:RESERVE=") then
+or line == "W:CLRPULL" or line:match("^W:RESERVE=")
+or line:match("^W:CFG=") then
 local okp, probe = pcall(require, "svc/probe")
 if okp and probe then
 local handled, text = probe.handle(line)

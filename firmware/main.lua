@@ -7,7 +7,7 @@ main.lua - 启动编排
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-07-vkbox-v7"
+BUILD_ID = "2026-12-07-vkbox-v8"
 -- 发布版开关: true=发布, false=开发。改 lua/_build_flag.lua 即可切版本。
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -325,7 +325,8 @@ _G.vcom_handle = function(line)
     --   配置落盘之后命令层的【源码 42KB】根本进不来, 这几条要能顶上,
     --   否则设备会变成"控制台失联"(见 svc/probe.lua 文件头)。
     if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
-        or line == "W:CLRPULL" or line:match("^W:RESERVE=") then
+        or line == "W:CLRPULL" or line:match("^W:RESERVE=")
+        or line:match("^W:CFG=") then
         local okp, probe = pcall(require, "svc/probe")
         if okp and probe then
             local handled, text = probe.handle(line)

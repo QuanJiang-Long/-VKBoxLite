@@ -186,10 +186,35 @@ return "RET:FAIL:CFG:cfgstore 不可用"
 end
 local n, err = cfgstore.normalize_poll(t, true)
 if not n then return "RET:FAIL:CFG:" .. tostring(err) end
+
+
+
+
+M.make_room()
 local pok, a1, a2 = pcall(cfgstore.save_poll_norm, n)
 if not pok then return "RET:FAIL:CFG:" .. tostring(a1) end
 if not a1 then return "RET:FAIL:CFG:" .. tostring(a2) end
+
+
+if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+M.make_room()
 return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
+end
+
+
+
+
+
+function M.make_room()
+collectgarbage("collect")
+collectgarbage("collect")
+local okc, cfgstore = pcall(require, "cfg")
+if okc and cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+local okd, collector = pcall(require, "data/collector")
+if okd and collector and collector.clear_all then pcall(collector.clear_all) end
+local okp, poll = pcall(require, "bus/poll")
+if okp and poll and poll.is_running and poll.is_running() then pcall(poll.stop) end
+collectgarbage("collect")
 end
 
 function M.handle(line)

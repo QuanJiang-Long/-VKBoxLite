@@ -186,10 +186,35 @@ function M.set_cfg(payload)
     end
     local n, err = cfgstore.normalize_poll(t, true)
     if not n then return "RET:FAIL:CFG:" .. tostring(err) end
+    -- ⚠️ 落盘前必须【腾水】(同 svc/cmd.lua 的 make_room): 这条路的对面是
+    --   60 点的表, 而落盘本身还要连续块(shard.join 一次 ~4KB)+ 归一化表
+    --   (~12KB)+ 解码缓存。不腾水的话池子会被顶到 29xKB, 落盘中途直接
+    --   "not enough memory"(真机 2026-12-07: 第一次写就撞这个)。
+    M.make_room()
     local pok, a1, a2 = pcall(cfgstore.save_poll_norm, n)
     if not pok then return "RET:FAIL:CFG:" .. tostring(a1) end
     if not a1 then return "RET:FAIL:CFG:" .. tostring(a2) end
+    -- 写完把解码缓存放掉(纯缓存, fskv 内容没动) —— 平台槽/手动槽的解码
+    --   表留在堆上, 后面的下发就放不下了
+    if cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+    M.make_room()
     return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
+end
+
+-- 腾水: 放掉【纯引用】的那几块(不收到 GC 就等于没放)
+--   - 配置解码缓存(cfg.lua): 整份配置的解码表 + 各分片原始 JSON, 60 行十几 KB
+--   - 采集缓存(collector): 值/dtype/conf + 帧环
+--   - 轮询(如果真在跑): 寄存器表 + 合并计划
+function M.make_room()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    local okc, cfgstore = pcall(require, "cfg")
+    if okc and cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+    local okd, collector = pcall(require, "data/collector")
+    if okd and collector and collector.clear_all then pcall(collector.clear_all) end
+    local okp, poll = pcall(require, "bus/poll")
+    if okp and poll and poll.is_running and poll.is_running() then pcall(poll.stop) end
+    collectgarbage("collect")
 end
 
 function M.handle(line)
