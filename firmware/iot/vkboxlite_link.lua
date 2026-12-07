@@ -707,10 +707,21 @@ function M.publish_telemetry(items, nodeKey)
     return M.publish_raw(t.tele, json)
 end
 
-function M.publish_node_register(rows, revision)
+-- node.register 的报文【造一次、缓存起来】。
+-- ⚠️ 2026-12-07: 原来每次发布都现造:
+--     payload_node_register(rows) -> 8KB 串, 再 envelope(...) 包一层 -> 又 8KB
+--   一份 60 点的注册报文要 28KB 左右的零散分配(rows 表 + 两个串)。
+--   启动瞬间第一次 tick 正好撞上分配不够(真机: alloc 8101 失败), 而原来
+--   【每次重试都重新造一遍】—— 于是每失败一次就把池子啃掉一块, 越试越糟
+--   (最大连续块 24576 -> 16384 -> 14336 -> 12288 一路往下掉)。
+--   现在: 开机的池子最干净(空闲一百多 KB), 那时造一次缓存好; 之后重试只
+--   重发缓存里的那一份, 不再有任何大块分配。
+local REG = { rev = nil, envelope = nil }
+
+-- 造好并缓存(不发布)。开机/配置变了之后调。
+function M.prepare_node_register(rows, revision)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
-    local t = topics(b)
     local payload = vkboxlite.payload_node_register({
         nodeKey = b.nodeKey,
         deviceName = b.nodeSn or b.nodeKey,
@@ -719,10 +730,23 @@ function M.publish_node_register(rows, revision)
         rows = rows,
         revision = revision or b.revision or "",
     })
-    local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
-    return M.publish_raw(topic, vkboxlite.envelope("node.register", {
+    REG.rev = revision or b.revision or ""
+    REG.envelope = vkboxlite.envelope("node.register", {
         bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
-    }, payload))
+    }, payload)
+    return true
+end
+
+-- 发布(用缓存好的那一份; 没缓存就现造 —— 兜底)
+function M.publish_node_register(rows, revision)
+    local b = M.load_binding()
+    if not b or not b.bindingId then return false, "unbound" end
+    if not REG.envelope then
+        local ok, err = M.prepare_node_register(rows, revision)
+        if not ok then return false, err end
+    end
+    local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
+    return M.publish_raw(topic, REG.envelope)
 end
 
 return M

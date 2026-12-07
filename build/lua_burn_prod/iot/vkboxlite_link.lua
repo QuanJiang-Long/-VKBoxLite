@@ -707,10 +707,21 @@ bindingId = b.bindingId, now = now(),
 return M.publish_raw(t.tele, json)
 end
 
-function M.publish_node_register(rows, revision)
+
+
+
+
+
+
+
+
+
+local REG = { rev = nil, envelope = nil }
+
+
+function M.prepare_node_register(rows, revision)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
-local t = topics(b)
 local payload = vkboxlite.payload_node_register({
 nodeKey = b.nodeKey,
 deviceName = b.nodeSn or b.nodeKey,
@@ -719,10 +730,23 @@ slaveAddr = tonumber(b.slave) or 1,
 rows = rows,
 revision = revision or b.revision or "",
 })
-local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
-return M.publish_raw(topic, vkboxlite.envelope("node.register", {
+REG.rev = revision or b.revision or ""
+REG.envelope = vkboxlite.envelope("node.register", {
 bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
-}, payload))
+}, payload)
+return true
+end
+
+
+function M.publish_node_register(rows, revision)
+local b = M.load_binding()
+if not b or not b.bindingId then return false, "unbound" end
+if not REG.envelope then
+local ok, err = M.prepare_node_register(rows, revision)
+if not ok then return false, err end
+end
+local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
+return M.publish_raw(topic, REG.envelope)
 end
 
 return M

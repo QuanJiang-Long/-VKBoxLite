@@ -517,13 +517,13 @@ local function platform_tick()
     if not S.registered then
         local codec = get_codec()
         if codec then
-            local rows = declared_rows()
-            local rev = codec.revision(rows)
-            local okr, errr = lk.publish_node_register(rows, rev)
+            -- rows 只在【缓存里没有】时才需要 —— 而它要解码整份配置(24KB 的
+            -- 零散分配)。缓存里有就直接发, 别每拍重算(那正是把池子啃碎的元凶)。
+            local okr, errr = lk.publish_node_register(nil, nil)
             if okr then
                 S.registered = true
                 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
-                    " rows=" .. tostring(#rows))
+                    " rows=" .. tostring(S.reg_rows or 0))
                 -- 报完就把【配置解码缓存】放掉: 它装的是整份配置的解码表 + 归一化
                 --   表(60 行二十几 KB), 而它缓存的正是刚才读的那份 —— 纯缓存,
                 --   留着就把池子顶住(真机: 注册完 max 连续块只剩 14K)。
@@ -532,8 +532,7 @@ local function platform_tick()
                 log.warn("iot", "node.register 失败(下一拍重试): " .. tostring(errr))
             end
         end
-    end
-    if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
+    end    if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
         platform_publish()
     end
 end
@@ -775,6 +774,24 @@ function M.set_manual(on, mode)
     if mode == "platform" then
         -- 进 platform: 先把旧 client 收掉(省 ~20KB), 链路由 lane_loop 起来
         collectgarbage("collect")
+        -- ⚠️ 2026-12-07: 趁池子还干净(刚开机那会儿空闲一百多 KB)把
+        --   node.register 的报文【造好缓存起来】。连上之后的每一拍只重发缓存
+        --   里那一份, 不再有大块分配 —— 原来每次现造(28KB 左右的零散分配),
+        --   启动瞬间分配不够就每拍重试一次、每重试一次把池子啃一块, 越试越糟。
+        local lkp = get_link()
+        if lkp and type(lkp.prepare_node_register) == "function" then
+            local codecp = get_codec()
+            if codecp then
+                local rowsp = declared_rows()
+                local okp, errp = lkp.prepare_node_register(rowsp, codecp.revision(rowsp))
+                if okp then
+                    S.reg_rows = #rowsp
+                    log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rowsp))
+                else
+                    log.warn("iot", "node.register 报文备制失败: " .. tostring(errp))
+                end
+            end
+        end
     else
         -- 回 manual/sniff: 停掉新链路, 让老 task_main 接管(manual)或不连(sniff)
         local lk = get_link()

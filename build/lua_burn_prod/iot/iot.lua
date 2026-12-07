@@ -517,13 +517,13 @@ end
 if not S.registered then
 local codec = get_codec()
 if codec then
-local rows = declared_rows()
-local rev = codec.revision(rows)
-local okr, errr = lk.publish_node_register(rows, rev)
+
+
+local okr, errr = lk.publish_node_register(nil, nil)
 if okr then
 S.registered = true
 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
-" rows=" .. tostring(#rows))
+" rows=" .. tostring(S.reg_rows or 0))
 
 
 
@@ -532,8 +532,7 @@ else
 log.warn("iot", "node.register 失败(下一拍重试): " .. tostring(errr))
 end
 end
-end
-if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
+end    if S.last_pub == 0 or pubsched.due("prop", c.interval_s) then
 platform_publish()
 end
 end
@@ -775,6 +774,24 @@ S.kick_flag = true
 if mode == "platform" then
 
 collectgarbage("collect")
+
+
+
+
+local lkp = get_link()
+if lkp and type(lkp.prepare_node_register) == "function" then
+local codecp = get_codec()
+if codecp then
+local rowsp = declared_rows()
+local okp, errp = lkp.prepare_node_register(rowsp, codecp.revision(rowsp))
+if okp then
+S.reg_rows = #rowsp
+log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rowsp))
+else
+log.warn("iot", "node.register 报文备制失败: " .. tostring(errp))
+end
+end
+end
 else
 
 local lk = get_link()
