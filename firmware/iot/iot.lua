@@ -153,6 +153,25 @@ local function active_cfg()
     return (ok and c) or nil
 end
 
+-- node.register 要报给平台的【采集面点位】。
+-- ⚠️ 2026-12-04: 这里原来直接用 active_cfg() —— 在 platform 档它读的是
+--   【平台槽 ds_pull】, 于是形成了死循环:
+--     平台槽空(还没下发过) → 设备报 rows=0 → 平台接管时 takenOver=0
+--     → 平台【不触发下发】 → 平台槽一直空 → 设备一直报 0
+--   真机实测: POST /devcom/config-sync/nodes/nk-1/takeover 返回
+--   {"takenOver":0,"identifiers":[]}, 没有 publish 字段 —— 平台根本没推。
+--   平台要先看到这台设备"有哪 60 个点"才会接管并下发。
+-- 现在: 平台槽有就用平台的(那是平台自己给的), 没有就报【设备自己的采集面】
+--   (ds_poll —— 用户手配的那份)。两者一致时没有差别。
+local function declared_rows()
+    local ac = active_cfg()
+    local rows = (ac and ac.regs) or {}
+    if #rows > 0 then return rows end
+    local okp, c = pcall(cfgstore.load_poll)
+    if okp and c and c.regs and #c.regs > 0 then return c.regs end
+    return rows
+end
+
 local M = {}
 
 -- 单元测试用: iot/pullcfg 有没有被拉进来 (12-fix-8)。
@@ -493,8 +512,7 @@ local function platform_tick()
         --   平台那边就一直不知道有这台设备。
         local codec = get_codec()
         if codec then
-            local ac = active_cfg()
-            local rows = (ac and ac.regs) or {}
+            local rows = declared_rows()
             local rev = codec.revision(rows)
             local okr, errr = lk.publish_node_register(rows, rev)
             if not okr then

@@ -168,11 +168,37 @@ function M.clr_pull()
     return "RET:CLRPULL=OK;cleared:" .. (r3 and "platform 配置" or "(本来就是空的)")
 end
 
+-- W:CFG=<json>: 把一份配置写进【手动槽 ds_poll】(设备自己的采集面)。
+--   为什么要在轻量层做(2026-12-04):
+--     平台下发 60 点之前, 设备得先"声明"自己有哪 60 个点, 平台接管时才会
+--     takenOver=60 并触发下发(死循环见 iot.lua 的 declared_rows 注释)。
+--     而 svc/cmd 的源码 42KB, 在 platform 档的池子里常常加载不进去 ——
+--     这条必须不依赖命令层。
+--   只写手动槽: 平台下发的点表落在【平台槽 ds_pull】(那是平台的副本),
+--     手动槽这份是"设备自己有什么"的声明, 两边各一份, 互不覆盖。
+function M.set_cfg(payload)
+    if not json then return "RET:FAIL:CFG:json 不可用" end
+    local ok, t = pcall(json.decode, payload)
+    if not ok or type(t) ~= "table" then return "RET:FAIL:CFG:bad json" end
+    local okc, cfgstore = pcall(require, "cfg")
+    if not okc or not cfgstore or type(cfgstore.save_poll_norm) ~= "function" then
+        return "RET:FAIL:CFG:cfgstore 不可用"
+    end
+    local n, err = cfgstore.normalize_poll(t, true)
+    if not n then return "RET:FAIL:CFG:" .. tostring(err) end
+    local pok, a1, a2 = pcall(cfgstore.save_poll_norm, n)
+    if not pok then return "RET:FAIL:CFG:" .. tostring(a1) end
+    if not a1 then return "RET:FAIL:CFG:" .. tostring(a2) end
+    return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
+end
+
 function M.handle(line)
     if line == "R:MEM" then return true, M.mem() end
     if line == "R:STAT" then return true, M.stat() end
     if line == "R:BIND" then return true, M.bind() end
     if line == "W:CLRPULL" then return true, M.clr_pull() end
+    local cfg = line:match("^W:CFG=(.*)$")
+    if cfg then return true, M.set_cfg(cfg) end
     local n = line:match("^W:RESERVE=(%d*)$")
     if n then return true, M.reserve(tonumber(n) or 0) end
     return false, nil

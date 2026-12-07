@@ -49,9 +49,6 @@ local M = {}
 
 
 local RESERVE_N = 40960
-
-
-local RESERVE_SIZES = { 32768, 24576, 16384, 12288, 8192 }
 local reserve, reserve_n = nil, 0
 local last_refresh = 0
 
@@ -79,22 +76,14 @@ end
 
 
 
+
 local function reserve_refresh()
 local t = os.time()
 if last_refresh and t - last_refresh < 60 then return end
 last_refresh = t
-if reserve then
+
 
 reserve_release()
-return
-end
-
-for _, n in ipairs(RESERVE_SIZES) do
-if reserve_take(n) then
-reserve_release()
-return
-end
-end
 end
 
 

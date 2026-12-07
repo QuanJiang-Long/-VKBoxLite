@@ -153,6 +153,25 @@ local ok, c = pcall(f)
 return (ok and c) or nil
 end
 
+
+
+
+
+
+
+
+
+
+
+local function declared_rows()
+local ac = active_cfg()
+local rows = (ac and ac.regs) or {}
+if #rows > 0 then return rows end
+local okp, c = pcall(cfgstore.load_poll)
+if okp and c and c.regs and #c.regs > 0 then return c.regs end
+return rows
+end
+
 local M = {}
 
 
@@ -493,8 +512,7 @@ pubsched.changed("prop")
 
 local codec = get_codec()
 if codec then
-local ac = active_cfg()
-local rows = (ac and ac.regs) or {}
+local rows = declared_rows()
 local rev = codec.revision(rows)
 local okr, errr = lk.publish_node_register(rows, rev)
 if not okr then

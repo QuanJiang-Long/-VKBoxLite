@@ -159,10 +159,37 @@ local okc, cfgstore = pcall(require, "cfg")
 if not okc or not cfgstore or type(cfgstore.clear_pull) ~= "function" then
 return "RET:FAIL:CLRPULL:cfgstore 不可用"
 end
-local ok, err, wrote = pcall(cfgstore.clear_pull)
-if not ok then return "RET:FAIL:CLRPULL:" .. tostring(err) end
-if not err then return "RET:FAIL:CLRPULL:" .. tostring(wrote) end
-return "RET:CLRPULL=OK;cleared:" .. (wrote and "platform 配置" or "")
+
+
+
+local pok, r1, r2, r3 = pcall(cfgstore.clear_pull)
+if not pok then return "RET:FAIL:CLRPULL:" .. tostring(r1) end
+if not r1 then return "RET:FAIL:CLRPULL:" .. tostring(r2) end
+return "RET:CLRPULL=OK;cleared:" .. (r3 and "platform 配置" or "(本来就是空的)")
+end
+
+
+
+
+
+
+
+
+
+function M.set_cfg(payload)
+if not json then return "RET:FAIL:CFG:json 不可用" end
+local ok, t = pcall(json.decode, payload)
+if not ok or type(t) ~= "table" then return "RET:FAIL:CFG:bad json" end
+local okc, cfgstore = pcall(require, "cfg")
+if not okc or not cfgstore or type(cfgstore.save_poll_norm) ~= "function" then
+return "RET:FAIL:CFG:cfgstore 不可用"
+end
+local n, err = cfgstore.normalize_poll(t, true)
+if not n then return "RET:FAIL:CFG:" .. tostring(err) end
+local pok, a1, a2 = pcall(cfgstore.save_poll_norm, n)
+if not pok then return "RET:FAIL:CFG:" .. tostring(a1) end
+if not a1 then return "RET:FAIL:CFG:" .. tostring(a2) end
+return string.format("RET:CFG=OK;regs:%d", #((n.regs) or {}))
 end
 
 function M.handle(line)
@@ -170,6 +197,8 @@ if line == "R:MEM" then return true, M.mem() end
 if line == "R:STAT" then return true, M.stat() end
 if line == "R:BIND" then return true, M.bind() end
 if line == "W:CLRPULL" then return true, M.clr_pull() end
+local cfg = line:match("^W:CFG=(.*)$")
+if cfg then return true, M.set_cfg(cfg) end
 local n = line:match("^W:RESERVE=(%d*)$")
 if n then return true, M.reserve(tonumber(n) or 0) end
 return false, nil

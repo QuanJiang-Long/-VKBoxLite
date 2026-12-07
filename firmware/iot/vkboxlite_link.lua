@@ -49,9 +49,6 @@ local M = {}
 --   ⚠️ 也别更大: 稳态下(60 点配置已落盘)池子的最大连续块稳定在 10240,
 --   预留块再大也换不来更大的连续块 —— 碎片化是稳态, 不是"被吃光"。
 local RESERVE_N = 40960
--- 刷新用的候选尺寸(从大到小): 池子被运行时慢慢吃掉时, 换一块【干净的】
---   大空间出来(见 reserve_refresh)
-local RESERVE_SIZES = { 32768, 24576, 16384, 12288, 8192 }
 local reserve, reserve_n = nil, 0
 local last_refresh = 0
 
@@ -74,31 +71,23 @@ local function reserve_release()
 end
 
 -- 空洞自愈: 池子里那块"干净的大空间"会被运行时慢慢吃掉(遥测/状态/回执
---   的字符串, 一次几 KB)。每分钟重新【占一块再放掉】一次 —— 换一块干净的
---   大空间出来, 下行报文随时进得来。
---   为什么是"占一块再放掉"而不是"一直占着": 一直占着的话平台推下来的
---   11KB 报文就挤不进去(那块空间被占着呢)。
---   为什么不在放掉的同时占回来: 占了它就等于没有留出落点。
+--   的字符串, 一次几 KB)。
+-- ⚠️ 2026-12-04: 原来的做法是"重新占一块再放掉"(想换一块干净的出来) ——
+--   实测这是【帮倒忙】: 分配器是首次适配, "占一块"会从当前最大的那个洞里
+--   挖走一块(32768→24576→16384→12288→8192 一路往下试, 每 60 秒试一轮),
+--   于是每分钟把最大连续块啃小一档(真机: 24576 → 16384)。现在只【放掉】,
+--   不再主动去占 —— 池子碎了就碎了, 至少不会自己把最大的洞也毁掉。
 local function reserve_refresh()
     local t = os.time()
     if last_refresh and t - last_refresh < 60 then return end
     last_refresh = t
-    if reserve then
-        -- 第一步: 放掉(开机占的那块)—— 平台随时可能推下来
-        reserve_release()
-        return
-    end
-    -- 已经被吃掉了? 重新占一块能占到的最大空间, 再放掉 → 一块干净的落点
-    for _, n in ipairs(RESERVE_SIZES) do
-        if reserve_take(n) then
-            reserve_release()
-            return
-        end
-    end
+    -- 放掉(开机占的那块): 平台随时可能推 config.apply, 那 11KB 报文
+    --   要有一块确定的大空间进得来。
+    reserve_release()
 end
 
 -- 开机就占: platform 档启动时池子最干净(126K 已用), 这时候最容易拿到
---   一块 20KB 的连续空间。占不住就算了(不致命, 只是没有备用的落点)。
+--   一块 40KB 的连续空间。占不住就算了(不致命, 只是没有备用的落点)。
 do
     local ok, n = reserve_take(RESERVE_N)
     if ok then
