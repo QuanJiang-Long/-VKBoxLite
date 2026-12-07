@@ -517,10 +517,15 @@ local function platform_tick()
     if not S.registered then
         local codec = get_codec()
         if codec then
-            if not S.reg_ready then
+            -- 就绪判据问链路层的缓存(node_register_ready), 不用 S 里的标志:
+            --   iot.start() 会 reset_state() 清空 S —— v11 真机就是这么丢的
+            --   (0.66s 报文备好, 0.77s 被清, tick 每 30 秒重造一次、次次失败,
+            --   报文一次都没发出去)。
+            local ready = lk.node_register_ready and lk.node_register_ready()
+            if not ready then
                 -- 报文没备好(开机那次失败/配置是后写的): 每 30 秒重试造一次。
-                --   造一次要 ~30KB 零散分配(解码 24KB + payload 8KB + 信封 8KB),
-                --   绝不能每拍都试 —— 每失败一次就把池子啃掉一块。
+                --   造一次要 ~30KB 零散分配(解码 24KB + 整帧 8KB), 绝不能每拍
+                --   都试 —— 每失败一次就把池子啃掉一块。
                 local t = (os.time and os.time()) or 0
                 if (S.reg_try_at or 0) + 30 <= t then
                     S.reg_try_at = t
@@ -529,7 +534,6 @@ local function platform_tick()
                         codec.revision(rows))
                     if pok and okp and #rows > 0 then
                         S.reg_ready = true
-                        S.reg_rows = #rows
                         log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rows))
                         pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
                     else
@@ -543,7 +547,7 @@ local function platform_tick()
                 if okr then
                     S.registered = true
                     log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
-                        " rows=" .. tostring(S.reg_rows or 0))
+                        " rows=" .. tostring(lk.node_register_rows and lk.node_register_rows() or 0))
                 else
                     log.warn("iot", "node.register 发送失败(下一拍重试): " .. tostring(errr))
                 end
@@ -806,8 +810,6 @@ function M.set_manual(on, mode)
                 local pok, okp, errp = pcall(lkp.prepare_node_register, rowsp,
                     codecp.revision(rowsp))
                 if pok and okp then
-                    S.reg_rows = #rowsp
-                    S.reg_ready = (#rowsp > 0) or nil
                     log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rowsp))
                     -- 造完就把配置解码缓存放掉(纯缓存, 24KB 左右), 给连上后的
                     --   第一拍和下行报文腾地方

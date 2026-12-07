@@ -108,6 +108,8 @@ end)
 ok(pok, "prepare_node_register 不抛异常")
 if pok then
     ok(perr == true or perr == nil, "prepare_node_register 返回成功")
+    ok(link.node_register_ready() == true, "备好之后 node_register_ready() 为真")
+    eq(link.node_register_rows(), 60, "缓存里记着 60 个点")
     -- 缓存好了以后 publish 不该再重造: rows 传 nil 也得能发
     local qok = pcall(function() return link.publish_node_register(nil, nil) end)
     ok(qok, "publish_node_register 用缓存(rows=nil)不抛异常")

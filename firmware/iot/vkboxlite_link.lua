@@ -741,8 +741,17 @@ function M.prepare_node_register(rows, revision)
         rows = rows,
         revision = REG.rev,
     })
+    REG.rows_n = #rows
     return true
 end
+
+-- 报文准备好了没有、里面有几个点。
+-- ⚠️ 2026-12-07: 判据必须放在本模块(REG)里, 不能让调用方用 iot 的 S 表记 ——
+--   iot.start() 里 reset_state() 会清空 S(v11 真机: 报文 0.66s 就备好了,
+--   0.77s 被清掉, 于是 tick 以为没备好, 每 30 秒重造一次、次次失败,
+--   报文一次都没发出去)。
+function M.node_register_ready() return REG.envelope ~= nil end
+function M.node_register_rows() return REG.rows_n or 0 end
 
 -- 发布(用缓存好的那一份; 没缓存就现造 —— 兜底)
 -- ⚠️ 2026-12-07: 没缓存且没给 rows 时【直接失败】。原来会拿 rows=nil 现造,

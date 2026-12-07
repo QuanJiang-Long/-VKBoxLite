@@ -741,8 +741,17 @@ slaveAddr = tonumber(b.slave) or 1,
 rows = rows,
 revision = REG.rev,
 })
+REG.rows_n = #rows
 return true
 end
+
+
+
+
+
+
+function M.node_register_ready() return REG.envelope ~= nil end
+function M.node_register_rows() return REG.rows_n or 0 end
 
 
 

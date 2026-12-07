@@ -517,7 +517,12 @@ end
 if not S.registered then
 local codec = get_codec()
 if codec then
-if not S.reg_ready then
+
+
+
+
+local ready = lk.node_register_ready and lk.node_register_ready()
+if not ready then
 
 
 
@@ -529,7 +534,6 @@ local pok, okp, errp = pcall(lk.prepare_node_register, rows,
 codec.revision(rows))
 if pok and okp and #rows > 0 then
 S.reg_ready = true
-S.reg_rows = #rows
 log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rows))
 pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
 else
@@ -543,7 +547,7 @@ local okr, errr = lk.publish_node_register(nil, nil)
 if okr then
 S.registered = true
 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
-" rows=" .. tostring(S.reg_rows or 0))
+" rows=" .. tostring(lk.node_register_rows and lk.node_register_rows() or 0))
 else
 log.warn("iot", "node.register 发送失败(下一拍重试): " .. tostring(errr))
 end
@@ -806,8 +810,6 @@ local rowsp = declared_rows()
 local pok, okp, errp = pcall(lkp.prepare_node_register, rowsp,
 codecp.revision(rowsp))
 if pok and okp then
-S.reg_rows = #rowsp
-S.reg_ready = (#rowsp > 0) or nil
 log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rowsp))
 
 
