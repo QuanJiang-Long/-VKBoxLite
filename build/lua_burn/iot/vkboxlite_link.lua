@@ -586,7 +586,12 @@ S.tx = S.tx + 1
 
 local seg = tostring(topic):match("([^/]+)$") or "?"
 local body = payload:match('"payload":(.*)$') or payload
-log.info("vkboxlite", string.format("pub %s %dB %s", seg, #payload, body:sub(1, 110)))
+
+
+local issued = tonumber(payload:match('"issuedAt":(%d+)'))
+local d = issued and (os.time() - issued) or nil
+log.info("vkboxlite", string.format("pub %s %dB t=%s %s", seg, #payload,
+d and (tostring(d) .. "s前") or "?", body:sub(1, 110)))
 end
 return ok
 end

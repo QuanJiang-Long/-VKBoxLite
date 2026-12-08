@@ -586,7 +586,12 @@ local function publish(cli, topic, payload)
         --   node.register 能看到第一个点, telemetry 能看到前几个 items。
         local seg = tostring(topic):match("([^/]+)$") or "?"
         local body = payload:match('"payload":(.*)$') or payload
-        log.info("vkboxlite", string.format("pub %s %dB %s", seg, #payload, body:sub(1, 110)))
+        -- 时间窗也要打: node.register 的帧是【开机 0.7s】就冻住的, 那时候还没对时
+        --   (NTP 2.3s)。时间窗离谱的话平台会直接 INVALID_MESSAGE —— 一帧死到底。
+        local issued = tonumber(payload:match('"issuedAt":(%d+)'))
+        local d = issued and (os.time() - issued) or nil
+        log.info("vkboxlite", string.format("pub %s %dB t=%s %s", seg, #payload,
+            d and (tostring(d) .. "s前") or "?", body:sub(1, 110)))
     end
     return ok
 end
