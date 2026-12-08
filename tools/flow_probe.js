@@ -172,6 +172,14 @@ c.onPub = (topic, payload) => {
   if (DO_REGISTER) {
     const props = [];
     for (let i = 0; i < 60; i++) {
+      if (arg("regshape", "doc") === "device") {
+        // 设备当前固件(v21)的真实形状: 属性级 dataType = Modbus 类型
+        props.push({
+          id: "A" + (i + 1), name: "A" + (i + 1), dataType: MBTYPE,
+          modbus: { slave: 1, address: i + ADDRBASE, quantity: 1, functionCode: 3, dataType: MBTYPE },
+        });
+        continue;
+      }
       props.push({
         id: "A" + (i + 1), name: "A" + (i + 1), dataType: TSLTYPE, valueType: "integer",
         unit: "", decimals: 0, source: "manual", isReadonly: true,
@@ -183,9 +191,9 @@ c.onPub = (topic, payload) => {
       nodes: [{
         nodeKey: NODE, deviceName: NODE,
         endpoint: { commName: "rtu1", slaveAddr: "1" },
-        source: "manual", owner: "local", acquisition: "active",
+        source: arg("src", "manual"), owner: arg("owner", "local"), acquisition: "active",
         capabilities: ["telemetry", "write"],
-        revision: "0".repeat(64),
+        revision: arg("revstr", "0".repeat(64)),
         model: { tslName: NODE, modelKey: NODE, revision: "0".repeat(64), properties: props },
       }],
     });
@@ -193,15 +201,20 @@ c.onPub = (topic, payload) => {
   }
 
   if (DO_TELEMETRY) {
+    const nItems = Number(arg("items", "1"));
+    const items = [];
+    for (let i = 0; i < nItems; i++) {
+      items.push({ id: "A" + (i + 1), value: Number(arg("value", "12.5")) + i, sampledAt: Date.now(), quality: "good" });
+    }
     const body = JSON.stringify({
       protocolVersion: 1,
       bindingId: cred.bindingId,
       messageId: nid("msg"),
       nodeKey: NODE,
-      items: [{ id: T_ID, value: T_VAL, sampledAt: Date.now(), quality: "good" }],
+      items: items,
     });
     await c.publish(BASE + "/telemetry/" + NODE, body, 1);
-    console.log(ts(), ">> telemetry " + NODE + " " + T_ID + "=" + T_VAL + " " + Buffer.byteLength(body) + "B");
+    console.log(ts(), ">> telemetry " + NODE + " items=" + nItems + " " + Buffer.byteLength(body) + "B");
   }
 
   if (DO_RECEIPT) {

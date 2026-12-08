@@ -384,6 +384,11 @@ if dg then parts[#parts + 1] = "desiredGeneration=" .. dg end
 if lm then parts[#parts + 1] = "locallyModified=true(设备报的版本和平台要的不一致)" end
 if lt then parts[#parts + 1] = "平台已收数 lastTelemetryAt=" .. lt end
 log.info("vkboxlite", table.concat(parts, " "))
+
+
+if st ~= "applied" then
+log.warn("vkboxlite", "应答全文(" .. #payload .. "B): " .. payload:sub(1, 240))
+end
 return nil, nil, "resp"
 end
 
@@ -573,7 +578,16 @@ end
 local function publish(cli, topic, payload)
 if not cli or not topic or not payload then return false end
 local ok = pcall(function() cli:publish(topic, payload, 1) end)
-if ok then S.tx = S.tx + 1 end
+if ok then
+S.tx = S.tx + 1
+
+
+
+
+local seg = tostring(topic):match("([^/]+)$") or "?"
+local body = payload:match('"payload":(.*)$') or payload
+log.info("vkboxlite", string.format("pub %s %dB %s", seg, #payload, body:sub(1, 110)))
+end
 return ok
 end
 

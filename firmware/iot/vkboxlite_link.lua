@@ -384,6 +384,11 @@ function M.on_frame(topic, payload, holder)
         if lm then parts[#parts + 1] = "locallyModified=true(设备报的版本和平台要的不一致)" end
         if lt then parts[#parts + 1] = "平台已收数 lastTelemetryAt=" .. lt end
         log.info("vkboxlite", table.concat(parts, " "))
+        -- 2026-12-08: 被拒时把应答原文打出来 —— 平台的 code 只有 INVALID_MESSAGE
+        --   这种粗标签, 真正原因(哪个字段/哪条消息)只在报文里。
+        if st ~= "applied" then
+            log.warn("vkboxlite", "应答全文(" .. #payload .. "B): " .. payload:sub(1, 240))
+        end
         return nil, nil, "resp"
     end
 
@@ -573,7 +578,16 @@ end
 local function publish(cli, topic, payload)
     if not cli or not topic or not payload then return false end
     local ok = pcall(function() cli:publish(topic, payload, 1) end)
-    if ok then S.tx = S.tx + 1 end
+    if ok then
+        S.tx = S.tx + 1
+        -- 2026-12-08: 现场排"平台拒了哪一帧"时, 光有"已发"没用。记一条短的:
+        --   pub <topic 末段> <字节> <payload 段头 110 字>
+        --   config.report 能看到 actualRevision/appliedVersion,
+        --   node.register 能看到第一个点, telemetry 能看到前几个 items。
+        local seg = tostring(topic):match("([^/]+)$") or "?"
+        local body = payload:match('"payload":(.*)$') or payload
+        log.info("vkboxlite", string.format("pub %s %dB %s", seg, #payload, body:sub(1, 110)))
+    end
     return ok
 end
 
