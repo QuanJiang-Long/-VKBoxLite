@@ -562,23 +562,39 @@ local function platform_tick()
             --   报文一次都没发出去)。
             local ready = lk.node_register_ready and lk.node_register_ready()
             if not ready then
-                -- 报文没备好(开机那次失败/配置是后写的): 每 30 秒重试造一次。
-                --   造一次要 ~30KB 零散分配(解码 24KB + 整帧 8KB), 绝不能每拍
-                --   都试 —— 每失败一次就把池子啃掉一块。
-                local t = (os.time and os.time()) or 0
-                if (S.reg_try_at or 0) + 30 <= t then
-                    S.reg_try_at = t
-                    local rows = declared_rows()
-                    local pok, okp, errp = pcall(lk.prepare_node_register, rows,
-                        codec.revision(rows))
-                    if pok and okp and #rows > 0 then
-                        S.reg_ready = true
-                        log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rows))
-                        pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
-                    else
-                        local why = pok and tostring(errp) or tostring(okp)
-                        log.warn("iot", "node.register 报文备制失败(30s 后再试): " .. why ..
-                            " rows=" .. tostring(#rows))
+                -- ⚠️ 2026-12-07 v19 真机: 平台 config.apply 落盘后, 这一段会在"重启前
+                --   那一拍"再试造一次, 必然 not enough memory(池子还没被重启清洗),
+                --   而两三秒后设备就软重启了 —— 开机那次是干净池子, 一次就备好。
+                --   所以【已经置位重启】时不再试, 省掉一条吓人的 W: 日志, 也省掉
+                --   一次把池子再啃一块的失败分配。用 package.loaded 查: 平台档
+                --   本来就 require 过 svc/apply, 这里不能为了一句话把它拉进来。
+                local armed = false
+                local ap = package.loaded["svc/apply"]
+                if ap and ap.reboot_armed then
+                    local oka, v = pcall(ap.reboot_armed)
+                    armed = (oka and v) or false
+                end
+                if armed then
+                    -- 等软重启, 这一拍什么都不做
+                else
+                    -- 报文没备好(开机那次失败/配置是后写的): 每 30 秒重试造一次。
+                    --   造一次要 ~30KB 零散分配(解码 24KB + 整帧 8KB), 绝不能每拍
+                    --   都试 —— 每失败一次就把池子啃掉一块。
+                    local t = (os.time and os.time()) or 0
+                    if (S.reg_try_at or 0) + 30 <= t then
+                        S.reg_try_at = t
+                        local rows = declared_rows()
+                        local pok, okp, errp = pcall(lk.prepare_node_register, rows,
+                            codec.revision(rows))
+                        if pok and okp and #rows > 0 then
+                            S.reg_ready = true
+                            log.info("iot", "node.register 报文已备好 rows=" .. tostring(#rows))
+                            pcall(function() if cfgstore.drop_cache then cfgstore.drop_cache() end end)
+                        else
+                            local why = pok and tostring(errp) or tostring(okp)
+                            log.warn("iot", "node.register 报文备制失败(30s 后再试): " .. why ..
+                                " rows=" .. tostring(#rows))
+                        end
                     end
                 end
             else

@@ -1251,4 +1251,41 @@ function M.clear_poll()
     return true, nil, wrote
 end
 
+-- 2026-12-07: 设开机默认模式 + 联动清除其他档配置。
+--   从 svc/cmd.lua 的 W:BOOTMODE 提出来(逻辑一字不改): platform 档 60 点在跑时
+--   池子只剩 8~9KB 连续块, 命令层(源码 42KB)加载不进来 —— 而"把开机档设回
+--   idle"是现场收尾的第一动作, 轻量层 svc/probe 必须也能做。
+--     设 manual   → 留 manual,   清 ds_pull + ds_infer
+--     设 platform → 留 platform, 清 ds_poll + ds_infer
+--     设 sniff    → 留 sniff,    清 ds_poll + ds_pull
+--     设 idle     → 只改 boot_mode 值, 不碰配置
+-- 返回 (ok, err, cleared): cleared = "真清掉了"的槽名列表(没写过的槽不算)
+function M.set_boot_mode(mode)
+    local m = str(mode, ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+    if m == "stop" then m = MODE_IDLE end
+    local ok, err = M.save_sys({ boot_mode = m })
+    if not ok then return false, err end
+    -- ⚠️ 必须拿【归一化之后】的值判档: save_sys 会把不认识的档折回 idle,
+    --   用原始入参比会出现"存成 idle 却按 manual 清槽"的错位。
+    --   load_sys 刚提交过, 走 norm_cache, 不再解一遍(零分配)。
+    local sysc = M.load_sys()
+    local real = (sysc and sysc.boot_mode) or MODE_IDLE
+    local cleared = {}
+    local function drop(name, fn)
+        local ok1, _, wrote = fn()
+        if ok1 and wrote then cleared[#cleared + 1] = name end
+    end
+    if real == MODE_MANUAL then
+        drop("platform", M.clear_pull)
+        drop("sniff", M.clear_infer)
+    elseif real == MODE_PLATFORM then
+        drop("manual", M.clear_poll)
+        drop("sniff", M.clear_infer)
+    elseif real == MODE_SNIFF then
+        drop("manual", M.clear_poll)
+        drop("platform", M.clear_pull)
+    end
+    return true, nil, cleared
+end
+
 return M

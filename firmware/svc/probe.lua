@@ -11,7 +11,10 @@ svc/probe.lua —— 轻量诊断: 不加载 svc/cmd 就能应答的几条
   R:MEM          内存口径(与 svc/cmd.lua 的 R:MEM 同格式, 前端/工具都能认)
   R:STAT         状态(与 svc/cmd.lua 的 R:STAT 同形: mode/data/guard/mqtt)
   R:BIND         平台绑定状态($vkbox/v1)
+  R:BOOTMODE     开机默认模式(ds_sys.boot_mode) —— 与命令层同格式
   W:CLRPULL      清空平台槽(ds_pull)
+  W:BOOTMODE=x   设开机默认模式(+其他档联动清槽, 与命令层同一份实现)
+  W:MODE=x       切档(manual/platform/sniff/idle) —— 与命令层同语义/同应答
   W:RESERVE=<n>  占住/放掉一块【连续】空间(n=0 = 放掉)—— 见 link 的预留块
 
 ⚠️ 为什么要顶替命令层(2026-12-04 真机):
@@ -233,13 +236,84 @@ function M.make_room()
     collectgarbage("collect")
 end
 
+-- 2026-12-07: R:BOOTMODE / W:BOOTMODE / W:MODE —— 为什么这三条也要在轻量层
+--
+--   真机量到的: platform 档 60 点在跑时, 池子常驻 27xKB / 307KB, 最大连续块
+--   只剩 8~9KB —— 而 svc/cmd 的【源码】42KB, 那个状态下它永远加载不进来。
+--   于是 W:MODE(切回 idle 放开总线) / W:BOOTMODE(设开机档) / R:BOOTMODE
+--   (查开机档) 全部发不动, 设备看起来像"锁死在 platform 档"。
+--   这三条要用的 ctrl / cfg 本来就常驻, 拼一份应答不额外占什么, 所以走这条路。
+--
+--   语义与 svc/cmd.lua 的同名命令完全一致(切档都走 ctrl.switch_mode, 设档都走
+--   cfg.set_boot_mode, 应答同形), 命令层加载后仍然归命令层管(见 main.lua 分派)。
+--
+-- ⚠️ 2026-12-07 用户定的口径: 切档【不写】boot_mode —— 开机默认模式只由
+--   W:BOOTMODE 单独设, "运行 A、开机 B" 照旧可用。跟随只发生在【保存配置那一刻】
+--   (svc/apply.lua 的 reboot_now)。
+function M.get_bootmode()
+    local okc, cfgstore = pcall(require, "cfg")
+    if not okc or not cfgstore or type(cfgstore.load_sys) ~= "function" then
+        return "RET:FAIL:BOOTMODE:cfgstore 不可用"
+    end
+    local sysc = cfgstore.load_sys()
+    return "RET:BOOTMODE=" .. tostring(sysc and sysc.boot_mode or "idle")
+end
+
+function M.set_bootmode(arg)
+    local okc, cfgstore = pcall(require, "cfg")
+    if not okc or not cfgstore or type(cfgstore.set_boot_mode) ~= "function" then
+        return "RET:FAIL:BOOTMODE:cfgstore 不可用"
+    end
+    -- ⚠️ pcall 多返回一层: (成功, ok, err, cleared)
+    local pok, ok1, err1, cleared = pcall(cfgstore.set_boot_mode, arg)
+    if not pok then return "RET:FAIL:BOOTMODE:" .. tostring(ok1) end
+    if not ok1 then return "RET:FAIL:BOOTMODE:" .. tostring(err1) end
+    if type(cleared) == "table" and #cleared > 0 then
+        return "RET:BOOTMODE=OK;cleared:" .. table.concat(cleared, "+")
+    end
+    return "RET:BOOTMODE=OK"
+end
+
+function M.set_mode(arg)
+    local okc, ctrl = pcall(require, "bus/ctrl")
+    if not okc or not ctrl or type(ctrl.switch_mode) ~= "function" then
+        return "RET:FAIL:MODE:ctrl 不可用"
+    end
+    local v = tostring(arg or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+    if v == "stop" then v = "idle" end
+    -- ⚠️ 必须 pcall: switch_mode 里会停轮询/连 MQTT, 抛出来的话这里不接住
+    --   整条控制台任务就断了(接下来连 R:MEM 都没人应)
+    local pok, ok1, msg, cleared, notcleared = pcall(ctrl.switch_mode, v)
+    if not pok then return "RET:FAIL:MODE:" .. tostring(ok1) end
+    if not ok1 then return "RET:FAIL:MODE:" .. tostring(msg) end
+    -- 与 svc/cmd.lua 的 mode_seg 同一套拼法: 段内 ';' 换空格(前端按 ';' 分段、
+    --   段内按第一个 ':' 拆键值), 段间用 ';'
+    local segs = {}
+    local buckets = { { "cleared", cleared }, { "notcleared", notcleared } }
+    for i = 1, 2 do
+        local key, list = buckets[i][1], buckets[i][2]
+        if type(list) == "table" and #list > 0 then
+            local parts = {}
+            for j = 1, #list do parts[j] = tostring(list[j]):gsub(";", " ") end
+            segs[#segs + 1] = key .. ":" .. table.concat(parts, "+")
+        end
+    end
+    if #segs == 0 then return "RET:MODE=OK" end
+    return "RET:MODE=OK;" .. table.concat(segs, ";")
+end
+
 function M.handle(line)
     if line == "R:MEM" then return true, M.mem() end
     if line == "R:STAT" then return true, M.stat() end
     if line == "R:BIND" then return true, M.bind() end
+    if line == "R:BOOTMODE" then return true, M.get_bootmode() end
     if line == "W:CLRPULL" then return true, M.clr_pull() end
     local cfg = line:match("^W:CFG=(.*)$")
     if cfg then return true, M.set_cfg(cfg) end
+    local bm = line:match("^W:BOOTMODE=(.*)$")
+    if bm then return true, M.set_bootmode(bm) end
+    local md = line:match("^W:MODE=(.*)$")
+    if md then return true, M.set_mode(md) end
     local n = line:match("^W:RESERVE=(%d*)$")
     if n then return true, M.reserve(tonumber(n) or 0) end
     return false, nil

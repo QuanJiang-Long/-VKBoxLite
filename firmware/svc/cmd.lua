@@ -1451,33 +1451,13 @@ local function reg_cmds()
     --   设 platform → 留 platform, 清 ds_poll + ds_infer
     --   设 sniff → 留 sniff, 清 ds_poll + ds_pull
     --   设 idle → 只改 boot_mode 值, 不碰配置
+    -- ⚠️ 2026-12-07: 逻辑挪进 cfg.set_boot_mode —— platform 档 60 点在跑时命令层
+    --   加载不进来, 轻量层 svc/probe 也得能设这个档(现场收尾"设回 idle")。
+    --   两份实现迟早会分叉, 所以只留一份, 这里只负责应答。
     M.reg("W:BOOTMODE", function(arg)
-        local m = trim(arg):lower()
-        local ok, err = cfgstore.save_sys({ boot_mode = m })
+        local ok, err, cleared = cfgstore.set_boot_mode(arg)
         if not ok then return M.reply("RET:FAIL:BOOTMODE:" .. tostring(err)) end
-        -- 联动清除其他档配置
-        local cleared = {}
-        if m == MODE_MANUAL then
-            -- 清 ds_pull + ds_infer
-            local ok1, _, w1 = cfgstore.clear_pull()
-            if ok1 and w1 then cleared[#cleared + 1] = "platform" end
-            local ok2, _, w2 = cfgstore.clear_infer()
-            if ok2 and w2 then cleared[#cleared + 1] = "sniff" end
-        elseif m == MODE_PLATFORM then
-            -- 清 ds_poll + ds_infer
-            local ok1, _, w1 = cfgstore.clear_poll()
-            if ok1 and w1 then cleared[#cleared + 1] = "manual" end
-            local ok2, _, w2 = cfgstore.clear_infer()
-            if ok2 and w2 then cleared[#cleared + 1] = "sniff" end
-        elseif m == MODE_SNIFF then
-            -- 清 ds_poll + ds_pull
-            local ok1, _, w1 = cfgstore.clear_poll()
-            if ok1 and w1 then cleared[#cleared + 1] = "manual" end
-            local ok2, _, w2 = cfgstore.clear_pull()
-            if ok2 and w2 then cleared[#cleared + 1] = "platform" end
-        end
-        -- idle 不碰配置
-        if #cleared > 0 then
+        if type(cleared) == "table" and #cleared > 0 then
             M.reply("RET:BOOTMODE=OK;cleared:" .. table.concat(cleared, "+"))
         else
             M.reply("RET:BOOTMODE=OK")

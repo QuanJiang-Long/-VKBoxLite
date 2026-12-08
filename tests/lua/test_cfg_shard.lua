@@ -775,6 +775,33 @@ do
   eq(cfg2.load_pull_head(), nil, '空槽回 nil')
 end
 
+-- ===== 18) set_boot_mode: idle 不碰配置, platform 清手动槽 (2026-12-07) =====
+-- 这条从 svc/cmd 的 W:BOOTMODE 提进了 cfg —— platform 档 60 点在跑时命令层
+--   加载不进来, 轻量层 svc/probe 也得能设开机档(现场收尾第一动作)。
+--   语义必须与原来一字不差: idle 只改 boot_mode(一个槽都不许清), platform 清 ds_poll。
+do
+  local cfg = fresh()
+  eq(cfg.save_poll({ slave = 1, regs = rows_short(3, 1) }), true, '先存一份手动点表')
+  eq(cfg.save_pull({ slave = 1, regs = rows_short(2, 1) }), true, '再存一份平台点表')
+  local ok, _e, cleared = cfg.set_boot_mode('idle')
+  eq(ok, true, 'set_boot_mode(idle) 成功')
+  eq(cfg.load_sys().boot_mode, 'idle', 'boot_mode 写成 idle')
+  eq(#cleared, 0, 'idle 一个槽都不清')
+  eq(cfg.has_poll_cfg(), true, '手动点表还在')
+  eq(cfg.has_pull_cfg(), true, '平台点表还在')
+  local ok2, _e2, cleared2 = cfg.set_boot_mode('platform')
+  eq(ok2, true, 'set_boot_mode(platform) 成功')
+  eq(cfg.load_sys().boot_mode, 'platform', 'boot_mode 写成 platform')
+  eq(cleared2 and cleared2[1], 'manual', '清掉的是手动槽')
+  eq(cfg.has_poll_cfg(), false, '手动点表清掉了')
+  eq(cfg.has_pull_cfg(), true, '平台点表留着(它是平台档要用的)')
+  -- 不认识的档: save_sys 折回 idle, 那就得当 idle 处理(不许按入参去清槽)
+  local ok3, _e3, cleared3 = cfg.set_boot_mode('bogus')
+  eq(ok3, false, '不认识的档直接报错, 不偷偷改成 idle')
+  eq(cleared3 == nil or #cleared3 == 0, true, '报错时一个槽都不动')
+  eq(cfg.has_pull_cfg(), true, '平台点表没被牵连')
+end
+
 if fails > 0 then
   print(string.format('FAIL: %d 个断言不过', fails))
   os.exit(1)

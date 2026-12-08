@@ -1451,33 +1451,13 @@ end)
 
 
 
+
+
+
 M.reg("W:BOOTMODE", function(arg)
-local m = trim(arg):lower()
-local ok, err = cfgstore.save_sys({ boot_mode = m })
+local ok, err, cleared = cfgstore.set_boot_mode(arg)
 if not ok then return M.reply("RET:FAIL:BOOTMODE:" .. tostring(err)) end
-
-local cleared = {}
-if m == MODE_MANUAL then
-
-local ok1, _, w1 = cfgstore.clear_pull()
-if ok1 and w1 then cleared[#cleared + 1] = "platform" end
-local ok2, _, w2 = cfgstore.clear_infer()
-if ok2 and w2 then cleared[#cleared + 1] = "sniff" end
-elseif m == MODE_PLATFORM then
-
-local ok1, _, w1 = cfgstore.clear_poll()
-if ok1 and w1 then cleared[#cleared + 1] = "manual" end
-local ok2, _, w2 = cfgstore.clear_infer()
-if ok2 and w2 then cleared[#cleared + 1] = "sniff" end
-elseif m == MODE_SNIFF then
-
-local ok1, _, w1 = cfgstore.clear_poll()
-if ok1 and w1 then cleared[#cleared + 1] = "manual" end
-local ok2, _, w2 = cfgstore.clear_pull()
-if ok2 and w2 then cleared[#cleared + 1] = "platform" end
-end
-
-if #cleared > 0 then
+if type(cleared) == "table" and #cleared > 0 then
 M.reply("RET:BOOTMODE=OK;cleared:" .. table.concat(cleared, "+"))
 else
 M.reply("RET:BOOTMODE=OK")

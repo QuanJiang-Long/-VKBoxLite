@@ -1251,4 +1251,41 @@ if wrote and fskv.save then pcall(fskv.save) end
 return true, nil, wrote
 end
 
+
+
+
+
+
+
+
+
+
+function M.set_boot_mode(mode)
+local m = str(mode, ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+if m == "stop" then m = MODE_IDLE end
+local ok, err = M.save_sys({ boot_mode = m })
+if not ok then return false, err end
+
+
+
+local sysc = M.load_sys()
+local real = (sysc and sysc.boot_mode) or MODE_IDLE
+local cleared = {}
+local function drop(name, fn)
+local ok1, _, wrote = fn()
+if ok1 and wrote then cleared[#cleared + 1] = name end
+end
+if real == MODE_MANUAL then
+drop("platform", M.clear_pull)
+drop("sniff", M.clear_infer)
+elseif real == MODE_PLATFORM then
+drop("manual", M.clear_poll)
+drop("sniff", M.clear_infer)
+elseif real == MODE_SNIFF then
+drop("manual", M.clear_poll)
+drop("platform", M.clear_pull)
+end
+return true, nil, cleared
+end
+
 return M

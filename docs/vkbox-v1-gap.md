@@ -1204,7 +1204,36 @@ v18 真机 18:18 那次“再推一次”整条链是通的（落盘 → `boot_m
    唯一的手动保存入口。v19：保存成功后 `arm_reboot()` + 延迟 1.5s 调
    `apply.reboot_now()`（复用同一份实现，不另写）。
 
-### 15.13 平台侧还没打通的（诚实记录）
+### 15.13 v20：命令层进不来时, 切档/开机档也得能做
+
+v19 真机验完“落盘 → 回执 → 软重启 → 起来照采”之后, 量到一个**结构性卡点**：
+
+- platform 档 60 点在跑时, 池子 `lua 277112/307192`、最大连续块只有 **8~9KB**；
+- `svc/cmd` 的**源码 42KB** → 那个状态下它永远加载不进来；
+- 于是 `W:MODE`（切回 idle 放开总线）、`W:BOOTMODE`（设开机档）、`R:BOOTMODE`
+  （查开机档）全部发不动 —— 设备看起来“锁死在 platform 档”, 收尾只能靠重新烧录。
+  前端切档同理会失败（它发的就是这几条）。
+
+v20 把这三条放进轻量层 `svc/probe.lua`, 并把逻辑**只留一份**：
+
+| 命令 | 实现 | 说明 |
+|---|---|---|
+| `R:BOOTMODE` | `cfg.load_sys()` | 读 `ds_sys.boot_mode`, 与命令层同格式 |
+| `W:BOOTMODE=<档>` | `cfg.set_boot_mode()`（新） | 从 cmd 的 `W:BOOTMODE` 整段提出来的: 设档 + 联动清其他槽（manual→清 ds_pull+ds_infer, platform→清 ds_poll+ds_infer, sniff→清 ds_poll+ds_pull, idle→不动配置）。⚠️ 判档用**归一化之后**的值, 不然 “存成 idle 却按 manual 清槽” |
+| `W:MODE=<档>` | `ctrl.switch_mode()` | 与命令层同语义同应答（`RET:MODE=OK[;cleared:...;notcleared:...]`），切档仍然**不写** boot_mode |
+
+分派次序（`main.lua`）：这几条**优先命令层**（cmd 的 `W:MODE` 还要作废 `W:CSHARD`
+暂存会话, 那套状态在 cmd 里）, 只有 `load_cmd()` 失败时才落回轻量层。
+
+顺带两处收尾：
+
+- `iot` 的 `node.register` 重造：**已置位重启时不再试**。v19 真机 18:35:14 那条
+  `报文备制失败: not enough memory` 就是落盘后、重启前那一拍白试的（2 秒后重启,
+  开机是干净池子一次就备好）。判据用 `package.loaded["svc/apply"]`，不额外拉模块。
+- 单测：`test_cfg_shard` 新增 18) `set_boot_mode`（idle 不清槽 / platform 清手动槽 /
+  非法档报错且不动配置）。
+
+### 15.14 平台侧还没打通的（诚实记录）
 
 - **节点一直 `syncState=pending_remote` / `lastAckedGeneration=0`**，
   `config-sync/gateways` 里 `pendingRemote=1 / inSync=0 / reportedRevision=0`。

@@ -7,7 +7,7 @@ main.lua - 启动编排
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-07-vkbox-v19"
+BUILD_ID = "2026-12-07-vkbox-v20"
 -- 发布版开关: true=发布, false=开发。改 lua/_build_flag.lua 即可切版本。
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -337,7 +337,25 @@ _G.vcom_handle = function(line)
         end
     end
     local c = load_cmd()
-    if not c then return false end
+    if not c then
+        -- ⚠️ 2026-12-07 真机: platform 档 60 点在跑时池子只剩 8~9KB 连续块, 命令层
+        --   (源码 42KB)永远加载不进来 —— 于是"切回 idle 放开总线"/"看/设开机档"
+        --   全部发不动, 设备看起来像锁死在那一个档里。这三条要用的 ctrl/cfg 本来
+        --   就常驻, 所以命令层进不来时落回轻量层(语义与命令层同一份实现)。
+        --   命令层能加载时【优先命令层】: 它的 W:MODE 还要作废 W:CSHARD 暂存会话,
+        --   那套状态在 cmd 里, 轻量层碰不到。
+        if line:match("^W:MODE=") or line:match("^W:BOOTMODE=") or line == "R:BOOTMODE" then
+            local okp, probe = pcall(require, "svc/probe")
+            if okp and probe then
+                local handled, text = probe.handle(line)
+                if handled then
+                    console_write(text)
+                    return true
+                end
+            end
+        end
+        return false
+    end
     return c.handle(line)
 end
 

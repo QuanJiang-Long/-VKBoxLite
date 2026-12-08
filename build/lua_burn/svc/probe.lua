@@ -28,6 +28,9 @@
 
 
 
+
+
+
 local util = require "util"
 local log = util.log()
 local rtos = util.try("rtos")
@@ -233,13 +236,84 @@ if okp and poll and poll.is_running and poll.is_running() then pcall(poll.stop) 
 collectgarbage("collect")
 end
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+function M.get_bootmode()
+local okc, cfgstore = pcall(require, "cfg")
+if not okc or not cfgstore or type(cfgstore.load_sys) ~= "function" then
+return "RET:FAIL:BOOTMODE:cfgstore 不可用"
+end
+local sysc = cfgstore.load_sys()
+return "RET:BOOTMODE=" .. tostring(sysc and sysc.boot_mode or "idle")
+end
+
+function M.set_bootmode(arg)
+local okc, cfgstore = pcall(require, "cfg")
+if not okc or not cfgstore or type(cfgstore.set_boot_mode) ~= "function" then
+return "RET:FAIL:BOOTMODE:cfgstore 不可用"
+end
+
+local pok, ok1, err1, cleared = pcall(cfgstore.set_boot_mode, arg)
+if not pok then return "RET:FAIL:BOOTMODE:" .. tostring(ok1) end
+if not ok1 then return "RET:FAIL:BOOTMODE:" .. tostring(err1) end
+if type(cleared) == "table" and #cleared > 0 then
+return "RET:BOOTMODE=OK;cleared:" .. table.concat(cleared, "+")
+end
+return "RET:BOOTMODE=OK"
+end
+
+function M.set_mode(arg)
+local okc, ctrl = pcall(require, "bus/ctrl")
+if not okc or not ctrl or type(ctrl.switch_mode) ~= "function" then
+return "RET:FAIL:MODE:ctrl 不可用"
+end
+local v = tostring(arg or ""):gsub("^%s+", ""):gsub("%s+$", ""):lower()
+if v == "stop" then v = "idle" end
+
+
+local pok, ok1, msg, cleared, notcleared = pcall(ctrl.switch_mode, v)
+if not pok then return "RET:FAIL:MODE:" .. tostring(ok1) end
+if not ok1 then return "RET:FAIL:MODE:" .. tostring(msg) end
+
+
+local segs = {}
+local buckets = { { "cleared", cleared }, { "notcleared", notcleared } }
+for i = 1, 2 do
+local key, list = buckets[i][1], buckets[i][2]
+if type(list) == "table" and #list > 0 then
+local parts = {}
+for j = 1, #list do parts[j] = tostring(list[j]):gsub(";", " ") end
+segs[#segs + 1] = key .. ":" .. table.concat(parts, "+")
+end
+end
+if #segs == 0 then return "RET:MODE=OK" end
+return "RET:MODE=OK;" .. table.concat(segs, ";")
+end
+
 function M.handle(line)
 if line == "R:MEM" then return true, M.mem() end
 if line == "R:STAT" then return true, M.stat() end
 if line == "R:BIND" then return true, M.bind() end
+if line == "R:BOOTMODE" then return true, M.get_bootmode() end
 if line == "W:CLRPULL" then return true, M.clr_pull() end
 local cfg = line:match("^W:CFG=(.*)$")
 if cfg then return true, M.set_cfg(cfg) end
+local bm = line:match("^W:BOOTMODE=(.*)$")
+if bm then return true, M.set_bootmode(bm) end
+local md = line:match("^W:MODE=(.*)$")
+if md then return true, M.set_mode(md) end
 local n = line:match("^W:RESERVE=(%d*)$")
 if n then return true, M.reserve(tonumber(n) or 0) end
 return false, nil

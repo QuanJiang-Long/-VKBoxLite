@@ -565,6 +565,21 @@ if not ready then
 
 
 
+
+
+
+local armed = false
+local ap = package.loaded["svc/apply"]
+if ap and ap.reboot_armed then
+local oka, v = pcall(ap.reboot_armed)
+armed = (oka and v) or false
+end
+if armed then
+
+else
+
+
+
 local t = (os.time and os.time()) or 0
 if (S.reg_try_at or 0) + 30 <= t then
 S.reg_try_at = t
@@ -579,6 +594,7 @@ else
 local why = pok and tostring(errp) or tostring(okp)
 log.warn("iot", "node.register 报文备制失败(30s 后再试): " .. why ..
 " rows=" .. tostring(#rows))
+end
 end
 end
 else
