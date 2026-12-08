@@ -267,6 +267,7 @@ local function topics(b)
 local ver = b.credVer or 1
 return {
 cmd = vkboxlite.topic(b.bindingId, ver, "command"),
+resp = vkboxlite.topic(b.bindingId, ver, "response"),
 result = vkboxlite.topic(b.bindingId, ver, "result"),
 tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
 request = vkboxlite.topic(b.bindingId, ver, "request"),
@@ -284,6 +285,13 @@ host = b.host, port = b.port, ssl = b.ssl,
 credVer = tonumber(b.credVer) or 1,
 revision = tonumber(b.revision) or 0,
 appliedVersion = tonumber(b.appliedVersion) or 0,
+
+
+
+
+
+last_rpc = S.last_rpc, last_rpc_status = S.last_rpc_status, last_rpc_code = S.last_rpc_code,
+desired_version = S.desired_version, reported_rev = S.reported_rev,
 connected = S.connected, subscribed = S.subscribed,
 tries = S.tries, last_err = S.last_err,
 rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
@@ -351,6 +359,33 @@ end
 local b = M.load_binding()
 if not b or not b.bindingId then return nil, nil, "unbound" end
 local t = topics(b)
+
+
+
+
+if topic == t.resp then
+S.rx = S.rx + 1
+local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
+local st = payload:match('"status"%s*:%s*"([%w_]+)"')
+local code = payload:match('"code"%s*:%s*"([%w_]+)"')
+local dv = tonumber(payload:match('"desiredVersion"%s*:%s*(%d+)'))
+local dg = tonumber(payload:match('"desiredGeneration"%s*:%s*(%d+)'))
+local rr = tonumber(payload:match('"reportedRevision"%s*:%s*(%-?%d+)'))
+local lm = payload:find('"locallyModified"%s*:%s*true') ~= nil
+local lt = tonumber(payload:match('"lastTelemetryAt"%s*:%s*(%d+)'))
+S.last_rpc, S.last_rpc_status, S.last_rpc_code = op, st, code
+if dv then S.desired_version = dv end
+if dg then S.desired_gen = dg end
+if rr then S.reported_rev = rr end
+local parts = { "RPC 应答 op=" .. tostring(op), "status=" .. tostring(st),
+"code=" .. tostring(code) }
+if dv then parts[#parts + 1] = "desiredVersion=" .. dv end
+if dg then parts[#parts + 1] = "desiredGeneration=" .. dg end
+if lm then parts[#parts + 1] = "locallyModified=true(设备报的版本和平台要的不一致)" end
+if lt then parts[#parts + 1] = "平台已收数 lastTelemetryAt=" .. lt end
+log.info("vkboxlite", table.concat(parts, " "))
+return nil, nil, "resp"
+end
 
 
 if topic ~= t.cmd and topic:sub(1, #t.cmd + 1) ~= t.cmd .. "/" then
@@ -445,8 +480,13 @@ function M.report_frame(b)
 return vkboxlite.envelope("config.report", {
 bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
 }, vkboxlite.payload_config_report({
-reportedRevision = tonumber(b.revision) or 0,
+
+
+
 appliedVersion = tonumber(b.appliedVersion) or 0,
+
+actualRevision = tonumber(b.revision) or 0,
+generation = tonumber(b.generation) or 0,
 }))
 end
 
@@ -477,7 +517,12 @@ if b then
 local t = topics(b)
 local ok, err = pcall(function() cli:subscribe(t.cmd, 1) end)
 S.subscribed = ok and true or false
-if not ok then log.warn("vkboxlite", "subscribe fail:", tostring(err)) end
+if not ok then log.warn("vkboxlite", "subscribe(cmd) fail:", tostring(err)) end
+
+
+
+local ok2, err2 = pcall(function() cli:subscribe(t.resp, 1) end)
+if not ok2 then log.warn("vkboxlite", "subscribe(resp) fail:", tostring(err2)) end
 end
 local sys = dep("sys", "sys")
 if sys and sys.publish then pcall(sys.publish, "vkboxlite_up") end
@@ -509,6 +554,7 @@ local ok, cli = pcall(mqtt.create, nil, b.host, b.port, b.ssl and true or false)
 if not ok or not cli then return false, "mqtt.create 失败: " .. tostring(cli) end
 S.cli = cli
 S.connected, S.subscribed = false, false
+S.receipt_asked = false   -- 每次连上问一次 receipt.query
 
 pcall(function() cli:auth(b.clientId, b.username, b.password, false) end)
 pcall(function() cli:keepalive(60) end)
@@ -555,6 +601,15 @@ S.pending_result = nil
 end
 publish(S.cli, t.request, M.report_frame(b))
 S.need_report = false
+
+
+
+if not S.receipt_asked then
+S.receipt_asked = true
+publish(S.cli, t.request, vkboxlite.frame_receipt_query({
+bindingId = b.bindingId, credentialVersion = b.credVer or 1,
+}))
+end
 
 
 

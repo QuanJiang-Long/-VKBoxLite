@@ -201,6 +201,19 @@ if pm and pm.is_running() then pm.stop() end
 
 
 
+
+if cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+do
+local okc, col = pcall(require, "data/collector")
+if okc and col and col.clear_all then pcall(col.clear_all) end
+end
+collectgarbage("collect")
+
+
+
+
+
+
 local slot = SLOT[mode]
 
 

@@ -267,6 +267,7 @@ local function topics(b)
     local ver = b.credVer or 1
     return {
         cmd = vkboxlite.topic(b.bindingId, ver, "command"),
+        resp = vkboxlite.topic(b.bindingId, ver, "response"),
         result = vkboxlite.topic(b.bindingId, ver, "result"),
         tele = vkboxlite.topic(b.bindingId, ver, "telemetry", b.nodeKey),
         request = vkboxlite.topic(b.bindingId, ver, "request"),
@@ -284,6 +285,13 @@ function M.status()
         credVer = tonumber(b.credVer) or 1,
         revision = tonumber(b.revision) or 0,
         appliedVersion = tonumber(b.appliedVersion) or 0,
+        -- 2026-12-08: RPC 应答面(response)的诊断值。现场"平台到底认没认"
+        --   看这几个, 不用再去平台后台翻:
+        --   last_rpc/last_rpc_status/last_rpc_code = 最后一条应答
+        --   desired_version = 平台要的版本(和 appliedVersion 不等 = 设备落后)
+        --   reported_rev = 平台记录到的我们的内容版本
+        last_rpc = S.last_rpc, last_rpc_status = S.last_rpc_status, last_rpc_code = S.last_rpc_code,
+        desired_version = S.desired_version, reported_rev = S.reported_rev,
         connected = S.connected, subscribed = S.subscribed,
         tries = S.tries, last_err = S.last_err,
         rx = S.rx, tx = S.tx, applied = S.applied, failed = S.failed,
@@ -351,6 +359,33 @@ function M.on_frame(topic, payload, holder)
     local b = M.load_binding()
     if not b or not b.bindingId then return nil, nil, "unbound" end
     local t = topics(b)
+
+    -- 2026-12-08: response 面 = 平台对我们 RPC 的应答(config.report / node.register
+    --   / receipt.query)。只记录、不回帧 —— 但这条记录是"平台到底认没认"的唯一
+    --   证据: status/code + desiredVersion + lastTelemetryAt 全在这里。
+    if topic == t.resp then
+        S.rx = S.rx + 1
+        local op = payload:match('"operation"%s*:%s*"([%w%.%-_]+)"')
+        local st = payload:match('"status"%s*:%s*"([%w_]+)"')
+        local code = payload:match('"code"%s*:%s*"([%w_]+)"')
+        local dv = tonumber(payload:match('"desiredVersion"%s*:%s*(%d+)'))
+        local dg = tonumber(payload:match('"desiredGeneration"%s*:%s*(%d+)'))
+        local rr = tonumber(payload:match('"reportedRevision"%s*:%s*(%-?%d+)'))
+        local lm = payload:find('"locallyModified"%s*:%s*true') ~= nil
+        local lt = tonumber(payload:match('"lastTelemetryAt"%s*:%s*(%d+)'))
+        S.last_rpc, S.last_rpc_status, S.last_rpc_code = op, st, code
+        if dv then S.desired_version = dv end
+        if dg then S.desired_gen = dg end
+        if rr then S.reported_rev = rr end
+        local parts = { "RPC 应答 op=" .. tostring(op), "status=" .. tostring(st),
+            "code=" .. tostring(code) }
+        if dv then parts[#parts + 1] = "desiredVersion=" .. dv end
+        if dg then parts[#parts + 1] = "desiredGeneration=" .. dg end
+        if lm then parts[#parts + 1] = "locallyModified=true(设备报的版本和平台要的不一致)" end
+        if lt then parts[#parts + 1] = "平台已收数 lastTelemetryAt=" .. lt end
+        log.info("vkboxlite", table.concat(parts, " "))
+        return nil, nil, "resp"
+    end
 
     -- 只认 command 面：可能是 .../command 或 .../command/<nodeKey>
     if topic ~= t.cmd and topic:sub(1, #t.cmd + 1) ~= t.cmd .. "/" then
@@ -445,8 +480,13 @@ function M.report_frame(b)
     return vkboxlite.envelope("config.report", {
         bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
     }, vkboxlite.payload_config_report({
-        reportedRevision = tonumber(b.revision) or 0,
+        -- 2026-12-08 实测: 平台拿 appliedVersion 和它的 desiredVersion 比 ——
+        --   相等就是"已同步"(locallyModified=false), 不等就是设备侧有本地改动。
+        --   所以这里报的是【上次应用中平台下发的 targetVersion】。
         appliedVersion = tonumber(b.appliedVersion) or 0,
+        -- actualRevision = 我们自己的内容版本(平台只存着当下一次下发的 base)
+        actualRevision = tonumber(b.revision) or 0,
+        generation = tonumber(b.generation) or 0,
     }))
 end
 
@@ -477,7 +517,12 @@ local function on_event(cli, event, data, payload)
             local t = topics(b)
             local ok, err = pcall(function() cli:subscribe(t.cmd, 1) end)
             S.subscribed = ok and true or false
-            if not ok then log.warn("vkboxlite", "subscribe fail:", tostring(err)) end
+            if not ok then log.warn("vkboxlite", "subscribe(cmd) fail:", tostring(err)) end
+            -- ⚠️ 2026-12-08: 必须同时订 response —— 平台的 RPC 应答(config.report /
+            --   node.register / receipt.query)全在这条主题上。以前只订 command,
+            --   应答全丢, 于是"平台到底认没认"只能靠猜(那 4 轮换形状的由来)。
+            local ok2, err2 = pcall(function() cli:subscribe(t.resp, 1) end)
+            if not ok2 then log.warn("vkboxlite", "subscribe(resp) fail:", tostring(err2)) end
         end
         local sys = dep("sys", "sys")
         if sys and sys.publish then pcall(sys.publish, "vkboxlite_up") end
@@ -509,6 +554,7 @@ local function open_session(b)
     if not ok or not cli then return false, "mqtt.create 失败: " .. tostring(cli) end
     S.cli = cli
     S.connected, S.subscribed = false, false
+    S.receipt_asked = false   -- 每次连上问一次 receipt.query
     -- cleanSession=false：掉线重连期间平台的重投还能收到
     pcall(function() cli:auth(b.clientId, b.username, b.password, false) end)
     pcall(function() cli:keepalive(60) end)
@@ -555,6 +601,15 @@ local function run_once(b)
     end
     publish(S.cli, t.request, M.report_frame(b))
     S.need_report = false
+    -- 2026-12-08: 连上顺手问一次"平台收到我的数据没有"(文档第 8 步, 可选)。
+    --   应答里 lastTelemetryAt / nodes[].state 是现场最硬的证据; 帧 150B,
+    --   每次连上发一次, 不影响池子。
+    if not S.receipt_asked then
+        S.receipt_asked = true
+        publish(S.cli, t.request, vkboxlite.frame_receipt_query({
+            bindingId = b.bindingId, credentialVersion = b.credVer or 1,
+        }))
+    end
 
     -- ⚠️ 2026-12-07(用户定的方向): 落盘后软重启一次 —— 但【回执必须先发出去】,
     --   它在 RAM 里(S.pending_result), 重启就没了。上面刚把它和 config.report

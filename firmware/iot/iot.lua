@@ -525,9 +525,17 @@ local function platform_on_apply(parsed)
     if lk2 and lk2.invalidate_node_register then pcall(lk2.invalidate_node_register) end
     S.registered = false
     S.reg_try_at = 0
-    -- 平台对账用的版本号: 用下发包里的 baseRevision(与探针实测一致),
-    -- 不是内容哈希 —— 平台 publish-status 认的是这个数字。
-    local rev = tonumber(parsed.baseRevision) or 0
+    -- ⚠️ 2026-12-08 实测改正: actualRevision 报【我们自己的内容版本】。
+    --   之前这里报 parsed.baseRevision(平台上一次的基线), 那个数字永远不变,
+    --   平台侧 revision 就跟不上内容的变化。
+    --   平台实际怎么用它(PC 实测): 它的下一次 config.apply 会把这个数当
+    --   baseRevision 发回来, 而"是否同步"只看 config.report 的 appliedVersion
+    --   和它的 desiredVersion 是否相等。所以这里给内容哈希最合理。
+    local rev = 0
+    if codec and codec.revision then
+        local okr, rv = pcall(codec.revision, pc.regs or {})
+        if okr and rv then rev = tonumber(rv) or 0 end
+    end
     return true, nil, rev
 end
 

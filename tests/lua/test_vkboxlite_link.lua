@@ -195,6 +195,23 @@ if body then
     -- 5. 非 command 面
     local _, _, act4 = link.on_frame("$vkbox/v1/b/x/c/1/request", body)
     eq(act4, "topic", "request 面不算下行指令")
+    -- 5b. response 面 = 平台对我们 RPC 的应答(2026-12-08 新增, 以前根本没订)
+    link.S.last_rpc, link.S.desired_version, link.S.reported_rev = nil, nil, nil
+    local _, _, actr = link.on_frame("$vkbox/v1/b/" .. b.bindingId .. "/c/2/response",
+        '{"protocolVersion":1,"requestId":"rq-1","operation":"config.report","status":"applied",'
+        .. '"code":"OK","payload":{"reportedRevision":1001,"appliedVersion":12,"desiredVersion":12,'
+        .. '"locallyModified":false}}')
+    eq(actr, "resp", "response 面只记录不回帧")
+    eq(link.S.last_rpc, "config.report", "记下最后一条应答的 operation")
+    eq(link.S.last_rpc_status, "applied", "记下 status")
+    eq(link.S.desired_version, 12, "记下平台要的版本")
+    eq(link.S.reported_rev, 1001, "记下平台收到的内容版本")
+    -- receipt.query 应答里的收数证据
+    link.on_frame("$vkbox/v1/b/" .. b.bindingId .. "/c/2/response",
+        '{"operation":"receipt.query","status":"applied","code":"OK","payload":'
+        .. '{"lastTelemetryAt":1796696703,"historyState":"not_required",'
+        .. '"nodes":[{"nodeKey":"nk-1","state":"registered"}]}}')
+    eq(link.S.last_rpc, "receipt.query", "receipt.query 也走同一条记录")
     -- 子 topic: command/<nodeKey> 也认
     link.S.last_apply_id, link.S.last_apply_res = nil, nil
     link.S.on_apply = function() return true, nil, 12 end
@@ -210,7 +227,9 @@ local ot6, op6, act6 = link.on_frame(
 eq(act6, "report", "config.get 应回 report")
 eq(ot6, "$vkbox/v1/b/" .. b.bindingId .. "/c/2/request", "report 走 request 面")
 ok(op6 and op6:find('"operation":"config.report"', 1, true) ~= nil, "report operation")
-ok(op6 and op6:find('"reportedRevision":12', 1, true) ~= nil, "reportedRevision")
+ok(op6 and op6:find('"actualRevision":12', 1, true) ~= nil, "actualRevision")
+ok(op6 and op6:find('"appliedVersion":1', 1, true) ~= nil,
+    "appliedVersion = 上次应用的 targetVersion(前面那轮 config.apply 落的是 1)")
 
 -- ---------- 6b. semantic.apply: 只回执, 不许动任何设备状态 ----------
 -- 真机原文(2026-12-07): payload.generation + items[].points[].{id,label,unit}

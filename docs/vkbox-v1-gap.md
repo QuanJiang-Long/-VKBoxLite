@@ -1252,3 +1252,73 @@ v20 把这三条放进轻量层 `svc/probe.lua`, 并把逻辑**只留一份**：
 - 485 总线上没接从机 → `Rx timeout … Rx n=0`，没有真实数据可上报（外部条件）。
 - 网关级物模型/上报服务仍为空（`GET /devcom/gateway-config/5` 无 configId）。
 
+### 15.15 v21：先在 PC 上用正式凭据把文档流程跑通，再回设备
+
+用户定的顺序（比反复烧录快得多）：**PC 模拟 → 通了再移植**。做的事和结论：
+
+**做法**：设备 `W:MODE=manual` 让开平台会话 → `tools/flow_probe.js` 用设备正式
+凭据（`vkbox-84a53bf4-…-c3`）连 `wss://dz.voltkun.com/mqtt`，订
+`response`+`command`，按文档发 `config.report`，再 `node.register` / `telemetry`
+/ `receipt.query`；平台侧用 `/devcom/gateway/5/connection` 和
+`/devcom/config-sync/nodes` 判决。
+
+**结论 1（根因确定）**：`config.report` 的**请求体字段发错了**。
+设备此前发的是平台**应答**的键（`reportedRevision/desiredVersion/
+desiredFingerprint/desiredGeneration/locallyModified`）。平台照样回
+`status:applied code:OK`，但版本号一个都没收。改成文档请求字段后：
+
+```
+请求 {"preconfigurationSupported":true,"actualRevision":1001,
+      "appliedVersion":19,"resources":[],"generation":19}
+应答 {"reportedRevision":1001,"appliedVersion":19,"desiredVersion":10,
+      "desiredGeneration":null,"locallyModified":true}
+平台 GET /gateway/5/connection → config.reportedRevision=1001   ← 之前恒为 0
+```
+
+**结论 2（同步键是 `appliedVersion`）**：报 `appliedVersion == desiredVersion`
+时 `locallyModified=false`，`actualRevision` 填什么都不影响这个判断。
+→ 设备要报的是「上一次应用的 `targetVersion`」。
+
+**结论 3（`result` 这条路是通的）**：`release`+`takeover` 拿到
+`config.apply{targetVersion:12, baseRevision:1001}`，PC 按文档回
+`result{status:applied,code:OK,appliedVersion:12,actualRevision:1002}`
+→ 平台 `config.lastApplyStatus=applied`、`reportedRevision=1002`
+（`baseRevision` 就是设备上次报的 `actualRevision`，印证平台确实存了）。
+**所以平台确认走 `result`**（用户已与平台确认：两处都兼容，按文档用 `result`）。
+
+**结论 4（平台按 `requestId` 幂等）**：同一 `requestId` 的第二条 `result`
+被丢弃、应答直接复用第一条的。排查时踩过：四次"不同参数"实验全返回同一应答，
+就是因为探针每次都用 `rq-config-report-0001`。
+
+**结论 5（收数证据接口）**：`receipt.query` 可用，应答
+`{nodes:[{nodeKey,nodeIndex,platformSN,state,error}], lastTelemetryAt,
+lastHistoryAt, historyState}`；`lastTelemetryAt` 随遥测前进 = 平台真的收到了。
+
+**结论 6（`pending_remote` 仍未解释）**：平台前端语言包把它标成
+「Ожидает доставки = 等待下发」（`in_sync 已同步 / pending_local 等待上传 /
+pending_remote 等待下发 / conflict`）。上面四条都绿灯后
+`declaredRevision` 仍 `null`、`lastAckedGeneration` 仍 0、`syncState` 仍
+`pending_remote`；`node.register`（0 基地址、平台快照原样属性）也不动它。
+它**不在文档的验收项里**（验收四条：网关已连接、绑定 active、点位有数据、
+配置发布回执 applied —— 全部满足），先当作平台内部状态记录。
+
+**结论 7（新挖出的设备缺陷）**：platform(60 点) 切 manual(60 点) 时
+**内存不够 → hardfault 重启**。真机日志：`poll stopped` → `lane -> manual` →
+`E/mem … used 298560 alloc 10228`（`mqtt.create`）→ `poll crashed …
+not enough memory` → 连崩 → 重启。原因是换档时上一档的归一化缓存（≈24KB）
+和 `dataCache`（60 行）都没放。
+
+**v21 改动**
+
+| 文件 | 改动 |
+|---|---|
+| `iot/vkboxlite.lua` | `payload_config_report` 改成文档**请求**字段；新增 `frame_receipt_query` |
+| `iot/vkboxlite_link.lua` | 订 `response` 主题；应答落日志（`RPC 应答 op/status/code/desiredVersion/lastTelemetryAt`）并记进 `S.last_rpc/desired_version/reported_rev`；`report_frame` 用 `appliedVersion=上次 targetVersion`、`actualRevision=内容版本`；连上发一次 `receipt.query` |
+| `iot/iot.lua` | `config.apply` 回执的 `actualRevision` 从 `baseRevision` 改成**内容哈希**（平台会把它当下一次下发的 base） |
+| `bus/ctrl.lua` | 切档时 `cfgstore.drop_cache()` + `collector.clear_all()` —— 两套 60 点表不再同时占内存 |
+| `tools/flow_probe.js` | PC 流程探针（report/register/telemetry/receipt/listen+ack） |
+| `tools/apply_ack_test.js` | 回执变体探针（rev=base/plus1/target、gen=node/none/payload、topic=result/both） |
+
+单测 35/35 通过；前端不受影响（`E:BIND` 只是多了几个只读字段）。
+
+

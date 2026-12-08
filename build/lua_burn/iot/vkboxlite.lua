@@ -376,15 +376,44 @@ return concat({
 })
 end
 
+
+
+
+
+
+
+
+
+
+
+
+
+
 function M.payload_config_report(r)
 r = r or {}
 return concat({
-'{"reportedRevision":', format("%d", r.reportedRevision or 0),
-',"desiredVersion":', r.desiredVersion and format("%d", r.desiredVersion) or "null",
+'{"preconfigurationSupported":true',
+',"actualRevision":', format("%d", r.actualRevision or 0),
 ',"appliedVersion":', format("%d", r.appliedVersion or 0),
-',"desiredFingerprint":', r.desiredFingerprint and M.jstr(r.desiredFingerprint) or "null",
-',"desiredGeneration":', r.desiredGeneration and format("%d", r.desiredGeneration) or "null",
-',"locallyModified":', r.locallyModified and "true" or "false", "}",
+',"resources":[]',
+',"generation":', format("%d", r.generation or 0),
+"}",
+})
+end
+
+
+
+
+function M.frame_receipt_query(ctx, now)
+local n = math.floor(now or os.time())
+return concat({
+'{"protocolVersion":1,"requestId":', M.jstr(ctx.reqId or M.req_id("rq-receipt", n)),
+',"bindingId":', M.jstr(ctx.bindingId),
+',"credentialVersion":', format("%d", ctx.credentialVersion or 1),
+',"operation":"receipt.query"',
+',"issuedAt":', format("%d", n),
+',"expiresAt":', format("%d", n + 300),
+',"payload":{}}',
 })
 end
 

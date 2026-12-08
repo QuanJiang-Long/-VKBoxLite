@@ -195,6 +195,19 @@ function M.switch_mode(mode, from_boot)
         --   池子刚被腾过的时候。
         local pm = pollmod(false)
         if pm and pm.is_running() then pm.stop() end
+        -- ⚠️ 2026-12-08 真机(必须做, 不然两套 60 点表直接崩):
+        --   platform 档(ds_pull 60 点) 切 manual 档(ds_poll 60 点) 时, 拉取档那份
+        --   归一化缓存(60 行 ≈ 24KB) 还挂在 cfg 的缓存里, dataCache 里的 60 行
+        --   也还在 —— 池子只剩 8KB, manual 的 mqtt.create(10KB) 直接
+        --   "E/mem memory allocation failed", 轮询协程连崩两次 -> hardfault 重启。
+        --   同一时刻只可能采一张表: 换档先把两份缓存全放掉, 新档自己会从 fskv
+        --   重新读(load_pull/load_poll 就在下面几行), 不额外多读一次 flash。
+        if cfgstore and cfgstore.drop_cache then pcall(cfgstore.drop_cache) end
+        do
+            local okc, col = pcall(require, "data/collector")
+            if okc and col and col.clear_all then pcall(col.clear_all) end
+        end
+        collectgarbage("collect")
         -- 档位先切再起轮询: iot.set_manual 会断开重连换订阅清单, 必须在
         -- 拉取握手之前就位, 否则 hello 发出去没人应答(platform 才需要)。
         -- ⚠️ 别把这里写反: set_manual(true)=手动档(订用户 topic),

@@ -376,15 +376,44 @@ function M.envelope(op, ctx, payload)
     })
 end
 
+-- config.report 的【请求】体 —— ⚠️ 2026-12-08 真机+PC 实测改正
+--
+-- 之前这里拼的是【平台应答】的那套键(reportedRevision/desiredVersion/
+--   desiredFingerprint/desiredGeneration/locallyModified), 平台虽然回
+--   applied/OK, 但设备侧版本号从来没送到 —— 平台那边 reportedRevision 一直
+--   是空的, syncState 卡在 pending_remote。
+-- 文档(第三方 Modbus RTU 网关接入 dz.voltkun.com)要求的是:
+--   {preconfigurationSupported, actualRevision, appliedVersion, resources, generation}
+-- 2026-12-08 PC 实测(设备凭证, 同一 binding):
+--   改成这套字段后平台应答 payload.reportedRevision=1001、locallyModified
+--   随着 appliedVersion 变 —— 说明平台只认 appliedVersion(和 desiredVersion 比)。
+--   所以 actualRevision 报【我们自己的内容版本】, appliedVersion 报【平台下发
+--   的 targetVersion】(应用成功后由调用方写进 binding)。
 function M.payload_config_report(r)
     r = r or {}
     return concat({
-        '{"reportedRevision":', format("%d", r.reportedRevision or 0),
-        ',"desiredVersion":', r.desiredVersion and format("%d", r.desiredVersion) or "null",
+        '{"preconfigurationSupported":true',
+        ',"actualRevision":', format("%d", r.actualRevision or 0),
         ',"appliedVersion":', format("%d", r.appliedVersion or 0),
-        ',"desiredFingerprint":', r.desiredFingerprint and M.jstr(r.desiredFingerprint) or "null",
-        ',"desiredGeneration":', r.desiredGeneration and format("%d", r.desiredGeneration) or "null",
-        ',"locallyModified":', r.locallyModified and "true" or "false", "}",
+        ',"resources":[]',
+        ',"generation":', format("%d", r.generation or 0),
+        "}",
+    })
+end
+
+-- receipt.query: 问平台"我报的数据你到底收到没有"(文档第 8 步, 可选)。
+--   应答里有 lastTelemetryAt / historyState / nodes[].state —— 现场排"平台
+--   收不到数据"最省事的一条证据。帧很小(150B), 连上后发一次就够。
+function M.frame_receipt_query(ctx, now)
+    local n = math.floor(now or os.time())
+    return concat({
+        '{"protocolVersion":1,"requestId":', M.jstr(ctx.reqId or M.req_id("rq-receipt", n)),
+        ',"bindingId":', M.jstr(ctx.bindingId),
+        ',"credentialVersion":', format("%d", ctx.credentialVersion or 1),
+        ',"operation":"receipt.query"',
+        ',"issuedAt":', format("%d", n),
+        ',"expiresAt":', format("%d", n + 300),
+        ',"payload":{}}',
     })
 end
 

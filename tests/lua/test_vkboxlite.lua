@@ -121,10 +121,26 @@ ok(res:find('"requestId":"rq-1"', 1, true) ~= nil, "result requestId")
 
 local env = vkboxlite.envelope("config.report",
     { bindingId = "b-1", credentialVersion = 3, now = 1793600000, reqId = "rq-x" },
-    vkboxlite.payload_config_report({ reportedRevision = 12, appliedVersion = 12 }))
+    vkboxlite.payload_config_report({ actualRevision = 12, appliedVersion = 12, generation = 3 }))
 ok(env:find('"issuedAt":1793600000', 1, true) ~= nil, "envelope issuedAt")
 ok(env:find('"expiresAt":1793600300', 1, true) ~= nil, "envelope expiresAt(默认 300s)")
 ok(env:find('"credentialVersion":3', 1, true) ~= nil, "envelope credentialVersion")
+-- 2026-12-08: config.report 的请求体必须是文档那套键。之前拼的是平台【应答】的键
+--   (reportedRevision/desiredVersion/…), 平台照样回 applied/OK, 但设备版本根本没
+--   送到 —— 平台 reportedRevision 一直空、syncState 卡 pending_remote。
+ok(env:find('"payload":{"preconfigurationSupported":true,"actualRevision":12,'
+    .. '"appliedVersion":12,"resources":[],"generation":3}}', 1, true) ~= nil,
+    "config.report 请求体 = 文档字段")
+ok(env:find('"reportedRevision"', 1, true) == nil, "不许再把平台应答字段当请求发")
+ok(env:find('"locallyModified"', 1, true) == nil, "不许再把平台应答字段当请求发(2)")
+
+-- receipt.query: 连上问一次"平台收到我的数据没有"
+local rq = vkboxlite.frame_receipt_query(
+    { bindingId = "b-1", credentialVersion = 3, reqId = "rq-r1" }, 1793600000)
+ok(rq:find('"operation":"receipt.query"', 1, true) ~= nil, "receipt.query operation")
+ok(rq:find('"payload":{}}', 1, true) ~= nil, "receipt.query 空 payload")
+ok(rq:find('"issuedAt":1793600000,"expiresAt":1793600300', 1, true) ~= nil,
+    "receipt.query 时间窗 300s")
 
 eq(vkboxlite.topic("b-1", 1, "telemetry", "nk-1"),
     "$vkbox/v1/b/b-1/c/1/telemetry/nk-1", "telemetry topic")

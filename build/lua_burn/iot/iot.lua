@@ -527,7 +527,15 @@ S.registered = false
 S.reg_try_at = 0
 
 
-local rev = tonumber(parsed.baseRevision) or 0
+
+
+
+
+local rev = 0
+if codec and codec.revision then
+local okr, rv = pcall(codec.revision, pc.regs or {})
+if okr and rv then rev = tonumber(rv) or 0 end
+end
 return true, nil, rev
 end
 
