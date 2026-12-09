@@ -59,7 +59,7 @@ ok(main_src and main_src:find("_G.vkbox_free_cmd", 1, true) ~= nil,
     "main.lua exports _G.vkbox_free_cmd")
 ok(main_src and main_src:find('package.loaded["svc/cmd"] = nil', 1, true) ~= nil,
     "free_cmd really unloads package.loaded")
-ok(main_src and main_src:find('ctrl.get_mode() == "platform"', 1, true) ~= nil,
+ok(main_src and main_src:find('cmode == "platform"', 1, true) ~= nil,
     "main.lua refuses to load cmd in platform mode")
 ok(main_src and main_src:find('R:PULLCFG', 1, true) ~= nil,
     "main.lua routes R:PULLCFG to the light layer")

@@ -356,7 +356,8 @@ end
 end
 
 local okc, ctrl = pcall(require, "bus/ctrl")
-if okc and ctrl and type(ctrl.get_mode) == "function" and ctrl.get_mode() == "platform" then
+local cmode = (okc and ctrl and type(ctrl.get_mode) == "function") and ctrl.get_mode() or nil
+if cmode == "platform" or cmode == "pollpull" then
 local okp, probe = pcall(require, "svc/probe")
 if okp and probe then
 local handled, text = probe.handle(line)

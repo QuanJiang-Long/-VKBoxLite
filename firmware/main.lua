@@ -356,7 +356,8 @@ _G.vcom_handle = function(line)
     end
     -- platform 档: 命令层一律不加载(内存留给 $vkbox/v1 链路, 见 free_cmd 注释)
     local okc, ctrl = pcall(require, "bus/ctrl")
-    if okc and ctrl and type(ctrl.get_mode) == "function" and ctrl.get_mode() == "platform" then
+    local cmode = (okc and ctrl and type(ctrl.get_mode) == "function") and ctrl.get_mode() or nil
+    if cmode == "platform" or cmode == "pollpull" then
         local okp, probe = pcall(require, "svc/probe")
         if okp and probe then
             local handled, text = probe.handle(line)
