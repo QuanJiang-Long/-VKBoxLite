@@ -927,6 +927,9 @@ function M.pull_start()
         -- 落盘回调先装上再开链路: 开机这条路 pull_start 比 iot.start 早,
         --   平台要是这会儿就下发 config.apply, 没回调会回 failed
         if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
+        -- 2026-12-09 真机: 进 platform 必须先把命令层卸掉(69KB), 否则
+        --   mqtt.create 要 10.2KB 连续块时池里只剩 2KB → 无限 reconnect: nil。
+        if _G.vkbox_free_cmd then pcall(_G.vkbox_free_cmd, "platform") end
         lk.start()
         lk.request_report()
         S.pull.state = "done"

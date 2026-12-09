@@ -158,6 +158,16 @@ function setFormLocked(locked) {
 }
 
 async function readCfg(quiet) {
+  // 2026-12-09: platform 档设备侧【不加载命令层】(69KB 让给平台链路, 否则
+  //   mqtt.create 拿不到连续块连不上平台) → R:CFG 必然失败。手动点按钮时
+  //   说清原因, 静默调用(quiet)直接跳过, 不刷无意义的红字。
+  if (isPlatform(S.mode)) {
+    if (!quiet) {
+      status('platform 档不读本机配置表（内存留给平台链路），配置以平台下发为准', false);
+      toast('platform 档读不到本机配置表');
+    }
+    return;
+  }
   // 取消 S.mode 守卫: waitPullDone/pollpull 自动刷新都要走这条路径填表单
   // (平台 push 后也要用, 见 renderPushBanner). 「读取配置」按钮本身在
   // pollpull 档下保留 (让用户主动查 ds_pull), sniff/idle 档下隐藏,

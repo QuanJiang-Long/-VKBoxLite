@@ -228,11 +228,14 @@ cmd /c tools\prep_burn.bat
 
 ### 进行中
 
-- **v23 真机验证**。2026-12-09 09:27 烧录后发现设备 fskv 被清空（日志 `W/user.sn empty, burn via W:SN=`、`mode=idle`），即设备当前**无 SN / 无绑定 / 无配置**，需要重新配网 + 烧 SN + 写绑定 + 下发配置后才能验 §8.2 四条。
+- **v24 待烧录验证**（`BUILD_ID=2026-12-09-vkbox-v24`）：修复「前端先读设备信息 → 再切 platform → 命令层占 69KB → `mqtt.create` 拿不到 10.2KB 连续块 → 永久 `reconnect: nil`」。
+  做法：进 platform 时 `free_cmd()` 卸掉 `svc/cmd`，platform 档不再加载命令层；`svc/probe` 补 `R:MODE / R:PULLCFG / W:PULLCFG`，前端 platform 页只用轻量层能给的（R:STAT / R:BIND / R:MODE）。
+- 2026-12-09 已补回设备 SN（`W:SN=VL20261012001`）与 60 点 `ds_poll`、平台绑定（credVer 3），等 v24 烧录后跑 §8.2 四条。
 
 ### 阻塞 / 已知问题
 
-- `syncState=pending_remote`、`declaredRevision=null`、`lastAckedGeneration=0` —— 待 v23 真正跑通 `node.register` 后复查（此前判断就是 requestId 被拒导致）。
+- **命令层与平台链路抢内存（v24 修）**：`svc/cmd`（源码 42KB，编译进堆 ~69KB）只要被前端指令触发加载，platform 档就再也建不起 MQTT（`mqtt.create` 要 10.2KB 连续块，池里只剩 2KB）。所以 platform 档**不加载命令层**，只用 `svc/probe` 子集（`R:MEM/R:STAT/R:BIND/R:MODE/R:BOOTMODE/R:PULLCFG`、`W:MODE/W:BOOTMODE/W:CFG/W:CLRPULL/W:PULLCFG`）。
+- `syncState=pending_remote`、`declaredRevision=null`、`lastAckedGeneration=0` —— 待 v24 真机跑通 `node.register` 后复查（此前判断是 requestId 被拒导致）。
 - 网关级物模型/上报服务仍为空（`GET /devcom/gateway-config/5` 无 configId），不影响设备侧接入。
 - `node.register` 的属性字段还不完整（缺 `valueType/unit/decimals/source`、`modbus.{byteOrder,signed,scale,offset}`），受 8~9KB 连续块约束，需要评估帧大小。
 - PC 端不能用带后缀的 clientId（`-pc` → CONNACK rc=5）；PC 探针要和设备抢同一个会话时，先把设备 `W:MODE=manual`。

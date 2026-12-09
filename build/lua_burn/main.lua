@@ -7,7 +7,7 @@
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-09-vkbox-v23"
+BUILD_ID = "2026-12-09-vkbox-v24"
 
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -184,6 +184,23 @@ log.error("boot", "  cmd 加载失败: " .. tostring(m))
 end
 return cmd_mod
 end
+
+
+
+
+
+
+local function free_cmd(why)
+if not cmd_mod then return end
+cmd_mod = nil
+cmd_tried = false
+if _pkg_ok then package.loaded["svc/cmd"] = nil end
+collectgarbage("collect")
+collectgarbage("collect")
+log.info("boot", "cmd 层已让出(" .. tostring(why or "") .. ") lua="
+.. tostring(math.floor(collectgarbage("count"))) .. "K")
+end
+_G.vkbox_free_cmd = free_cmd
 mod("cmd+prov", true, "lazy", "按需加载, 不占常驻", true)
 local ok, prov = pcall(require, "sn/prov")
 prov = mod("sn/prov", ok, prov, nil)
@@ -324,7 +341,8 @@ end
 
 
 
-if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
+if line == "R:MEM" or line == "R:STAT" or line == "R:BIND" or line == "R:MODE"
+or line == "R:PULLCFG" or line == "W:PULLCFG"
 or line == "W:CLRPULL" or line:match("^W:RESERVE=")
 or line:match("^W:CFG=") then
 local okp, probe = pcall(require, "svc/probe")
@@ -335,6 +353,21 @@ console_write(text)
 return true
 end
 end
+end
+
+local okc, ctrl = pcall(require, "bus/ctrl")
+if okc and ctrl and type(ctrl.get_mode) == "function" and ctrl.get_mode() == "platform" then
+local okp, probe = pcall(require, "svc/probe")
+if okp and probe then
+local handled, text = probe.handle(line)
+if handled then
+console_write(text)
+return true
+end
+end
+console_write("RET:FAIL:" .. (line:match("^%w+:[%w_]+") or "cmd")
+.. ":platform 档不加载命令层(内存留给平台链路), 需要完整指令请先 W:MODE=idle")
+return true
 end
 local c = load_cmd()
 if not c then

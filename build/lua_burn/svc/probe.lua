@@ -144,6 +144,45 @@ return "RET:STAT={" .. table.concat(parts, ",") .. "}"
 end
 
 
+
+
+
+function M.mode()
+local okc, ctrl = pcall(require, "bus/ctrl")
+if not okc or not ctrl or type(ctrl.status) ~= "function" then
+return "RET:FAIL:MODE:no ctrl"
+end
+local ok, m = pcall(ctrl.status)
+if not ok or not m then return "RET:FAIL:MODE:" .. tostring(m) end
+return "RET:MODE=" .. j(m)
+end
+
+
+
+function M.pullcfg()
+local oki, iot = pcall(require, "iot/iot")
+if not oki or not iot or type(iot.pull_start) ~= "function" then
+return "RET:FAIL:PULLCFG:iot 不可用"
+end
+if type(iot.pulling) == "function" and iot.pulling() then
+return "RET:PULLCFG=BUSY"
+end
+local ok, err = iot.pull_start()
+if not ok then return "RET:FAIL:PULLCFG:" .. tostring(err) end
+return "RET:PULLCFG=started"
+end
+
+function M.pullstat()
+local oki, iot = pcall(require, "iot/iot")
+if not oki or not iot or type(iot.pull_status) ~= "function" then
+return "RET:FAIL:PULLCFG:iot 不可用"
+end
+local ok, st = pcall(iot.pull_status)
+if not ok or not st then return "RET:FAIL:PULLCFG:" .. tostring(st) end
+return "RET:PULLCFG=" .. j(st)
+end
+
+
 function M.bind()
 local okl, lk = pcall(require, "iot/vkboxlite_link")
 if not okl or not lk or type(lk.status) ~= "function" then
@@ -305,6 +344,9 @@ end
 function M.handle(line)
 if line == "R:MEM" then return true, M.mem() end
 if line == "R:STAT" then return true, M.stat() end
+if line == "R:MODE" then return true, M.mode() end
+if line == "R:PULLCFG" then return true, M.pullstat() end
+if line == "W:PULLCFG" then return true, M.pullcfg() end
 if line == "R:BIND" then return true, M.bind() end
 if line == "R:BOOTMODE" then return true, M.get_bootmode() end
 if line == "W:CLRPULL" then return true, M.clr_pull() end

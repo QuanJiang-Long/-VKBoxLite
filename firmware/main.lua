@@ -7,7 +7,7 @@ main.lua - 启动编排
 
 PROJECT = "VKBoxLite"
 VERSION = "1.0.2"
-BUILD_ID = "2026-12-09-vkbox-v23"
+BUILD_ID = "2026-12-09-vkbox-v24"
 -- 发布版开关: true=发布, false=开发。改 lua/_build_flag.lua 即可切版本。
 _G.BUILD_RELEASE = require "_build_flag"
 _G.DEBUG = not _G.BUILD_RELEASE
@@ -184,6 +184,23 @@ local function load_cmd()
     end
     return cmd_mod
 end
+-- 2026-12-09 真机实测(必须记住): platform 档和命令层抢内存
+--   前端连上会先发 R:INFO 等 → svc/cmd 编译进堆 69KB(129K→189K);
+--   之后再切 platform, 平台链路 mqtt.create 要 10.2KB 连续块时池里最大只剩 2KB,
+--   日志是 "reconnect in N s: nil" 无限重试, 节点永远上不了平台。
+--   → 进入 platform 那一刻把命令层整个卸掉(链路优先), 之后只走 svc/probe 子集。
+--   切回 idle/manual 后 cmd_tried=false, 下一条指令到来时还能按需重载。
+local function free_cmd(why)
+    if not cmd_mod then return end
+    cmd_mod = nil
+    cmd_tried = false
+    if _pkg_ok then package.loaded["svc/cmd"] = nil end
+    collectgarbage("collect")
+    collectgarbage("collect")
+    log.info("boot", "cmd 层已让出(" .. tostring(why or "") .. ") lua="
+        .. tostring(math.floor(collectgarbage("count"))) .. "K")
+end
+_G.vkbox_free_cmd = free_cmd
 mod("cmd+prov", true, "lazy", "按需加载, 不占常驻", true)
 local ok, prov = pcall(require, "sn/prov")
 prov = mod("sn/prov", ok, prov, nil)
@@ -324,7 +341,8 @@ _G.vcom_handle = function(line)
     --   命令层一进来就量不出"还剩多少连续空间"了(那才是命门); 而且 60 点
     --   配置落盘之后命令层的【源码 42KB】根本进不来, 这几条要能顶上,
     --   否则设备会变成"控制台失联"(见 svc/probe.lua 文件头)。
-    if line == "R:MEM" or line == "R:STAT" or line == "R:BIND"
+    if line == "R:MEM" or line == "R:STAT" or line == "R:BIND" or line == "R:MODE"
+        or line == "R:PULLCFG" or line == "W:PULLCFG"
         or line == "W:CLRPULL" or line:match("^W:RESERVE=")
         or line:match("^W:CFG=") then
         local okp, probe = pcall(require, "svc/probe")
@@ -335,6 +353,21 @@ _G.vcom_handle = function(line)
                 return true
             end
         end
+    end
+    -- platform 档: 命令层一律不加载(内存留给 $vkbox/v1 链路, 见 free_cmd 注释)
+    local okc, ctrl = pcall(require, "bus/ctrl")
+    if okc and ctrl and type(ctrl.get_mode) == "function" and ctrl.get_mode() == "platform" then
+        local okp, probe = pcall(require, "svc/probe")
+        if okp and probe then
+            local handled, text = probe.handle(line)
+            if handled then
+                console_write(text)
+                return true
+            end
+        end
+        console_write("RET:FAIL:" .. (line:match("^%w+:[%w_]+") or "cmd")
+            .. ":platform 档不加载命令层(内存留给平台链路), 需要完整指令请先 W:MODE=idle")
+        return true
     end
     local c = load_cmd()
     if not c then

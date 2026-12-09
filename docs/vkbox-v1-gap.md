@@ -1382,4 +1382,44 @@ pub request 8301B t=850015944s前 {"nodes":[{"nodeKey":"nk-1",…
 单测 35/35（新增：`req_id` 不许带点、`config.report` 的 id 不许带点、
 时钟没对/签过 240s 一律不发且能自愈重签）。
 
+### 15.17 v24 —— platform 档的内存必须让给链路（2026-12-09 真机）
+
+**现象**：v23 烧好后，设备 SN/配置/绑定都补上，`W:MODE=platform` 返回 OK，但日志里：
+
+```
+E/mem memory allocation failed total 307192, used 290752, alloc 10228
+W/user.vkboxlite reconnect in 1 s: nil      ← 一直重试，最多退到 128s
+RET:MEM=mode:platform lua:291200/307192 sys:65/198K max:2048 fail:3072
+```
+
+`connected=false / tx=0 / tries=N`，平台侧 `reportedRevision` 不动。
+
+**根因**：`svc/cmd` 命令层（源码 42KB → 编译进堆 ~69KB）在 platform 档还常驻。
+触发路径很普通：**前端连上先读设备信息（`R:INFO` 等）→ 命令层被按需加载 →
+用户再点 platform**。此时池里只剩 2KB 最大连续块，而 `mqtt.create` 要 10.2KB，
+`node.register` 备制要 ~8KB —— 两样都拿不到，链路永远建不起来。
+
+也就是说：**只要用户先在前端看过设备信息，再切 platform，就 100% 连不上平台。**
+这解释了「PC 模拟全绿、真机 platform 死活连不上」的差异（PC 探针不用设备命令层）。
+
+**修法（v24）**：platform 档的链路优先，命令层整个让出。
+
+| 文件 | 改动 |
+|---|---|
+| `main.lua` | 新增 `free_cmd()` 并导出 `_G.vkbox_free_cmd`：`cmd_mod=nil`、`cmd_tried=false`、`package.loaded["svc/cmd"]=nil`、两次 `collectgarbage`；`vcom_handle` 里**platform 档直接不加载命令层**（只走 probe 子集，其它指令回 `RET:FAIL:...:platform 档不加载命令层...先 W:MODE=idle`） |
+| `iot/iot.lua` | `pull_start()` 的 platform 分支在 `lk.start()` 之前 `pcall(_G.vkbox_free_cmd, "platform")` |
+| `svc/probe.lua` | 新增 `R:MODE`（同 `ctrl.status()`）、`W:PULLCFG`、`R:PULLCFG` —— 前端在 platform 档每秒/按需要用的三条 |
+| 前端 | platform 档不再调 `readCfg` / `readMqtt`（R:CFG / R:MQTT 是命令层才有的），平台页只显示 R:STAT / R:BIND / R:MODE 能给出的信息；点「读取配置」会明说原因 |
+
+**代价**：platform 档用不了完整命令层（这是设计约束，原来就有：60 点跑起来时
+命令层源码都进不来）。现场收尾/切档仍可用 probe 子集。切回 idle/manual 后
+`cmd_tried=false`，下一条指令会按需重新加载。
+
+**复测顺序**（重要）：
+1. 烧 v24（无调试信息）→ 开机（boot_mode 还是 platform 也行）；
+2. `W:MODE=platform` → 看日志 `cmd 层已让出(platform)` 和 `R:MEM` 的 `max:`；
+3. 期望 `mqtt.create` 成功 → `conack` → `subscribed=true` → `node.register` 发出；
+4. `R:BIND` 里 `connected:true`、`last_rpc=node.register/registered`。
+
+
 

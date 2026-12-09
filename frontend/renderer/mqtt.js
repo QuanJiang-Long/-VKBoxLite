@@ -388,6 +388,12 @@ function renderSnStatus(s, c, pubTopics) {
 // quiet=true 跳过「有未保存更改」确认（保存/上报/重连之后的回读，以及
 // 刚连上串口还没有基线时）。这两处不该弹框：不是用户主动发起的读取
 async function readMqtt(quiet) {
+  // 2026-12-09: 同 readCfg —— platform 档命令层让给链路, R:MQTT 读不到。
+  //   平台档的连接信息在「平台绑定」面板(R:BIND, 轻量层)。
+  if (isPlatform(S.mode)) {
+    if (!quiet) status('platform 档不读 MQTT 表单（内存留给平台链路），连接信息看「平台绑定」', false);
+    return;
+  }
   if (!quiet && !await guardUnsaved(S.mqDirty, 'MQTT', '保存', () => { S.mqSnap = null; })) return;
   try {
     const r = await sendCmd(Protocol.Enc.mqtt(), 'MQTT');

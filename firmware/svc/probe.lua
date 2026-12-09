@@ -143,6 +143,45 @@ function M.stat()
     return "RET:STAT={" .. table.concat(parts, ",") .. "}"
 end
 
+-- R:MODE: 运行模式快照。与 svc/cmd.lua 的 R:MODE 同源(都取 ctrl.status())。
+--   2026-12-09: 前端每秒轮询的就是这条 —— 放进轻量层之后, idle/manual 档
+--   光看模式不会再触发加载 69KB 的命令层; platform 档更是只能走这条
+--   (那个档命令层必须让出内存, 见 main.lua free_cmd)。
+function M.mode()
+    local okc, ctrl = pcall(require, "bus/ctrl")
+    if not okc or not ctrl or type(ctrl.status) ~= "function" then
+        return "RET:FAIL:MODE:no ctrl"
+    end
+    local ok, m = pcall(ctrl.status)
+    if not ok or not m then return "RET:FAIL:MODE:" .. tostring(m) end
+    return "RET:MODE=" .. j(m)
+end
+
+-- W:PULLCFG / R:PULLCFG: platform 档的「重新上报」。platform 档不加载命令层,
+--   前端这个按钮必须能走轻量层(iot.pull_start 就是 request_report, 不需要 cmd)。
+function M.pullcfg()
+    local oki, iot = pcall(require, "iot/iot")
+    if not oki or not iot or type(iot.pull_start) ~= "function" then
+        return "RET:FAIL:PULLCFG:iot 不可用"
+    end
+    if type(iot.pulling) == "function" and iot.pulling() then
+        return "RET:PULLCFG=BUSY"
+    end
+    local ok, err = iot.pull_start()
+    if not ok then return "RET:FAIL:PULLCFG:" .. tostring(err) end
+    return "RET:PULLCFG=started"
+end
+
+function M.pullstat()
+    local oki, iot = pcall(require, "iot/iot")
+    if not oki or not iot or type(iot.pull_status) ~= "function" then
+        return "RET:FAIL:PULLCFG:iot 不可用"
+    end
+    local ok, st = pcall(iot.pull_status)
+    if not ok or not st then return "RET:FAIL:PULLCFG:" .. tostring(st) end
+    return "RET:PULLCFG=" .. j(st)
+end
+
 -- R:BIND: 平台绑定状态($vkbox/v1), 与 svc/cmd.lua 的 R:BIND 同源
 function M.bind()
     local okl, lk = pcall(require, "iot/vkboxlite_link")
@@ -305,6 +344,9 @@ end
 function M.handle(line)
     if line == "R:MEM" then return true, M.mem() end
     if line == "R:STAT" then return true, M.stat() end
+    if line == "R:MODE" then return true, M.mode() end
+    if line == "R:PULLCFG" then return true, M.pullstat() end
+    if line == "W:PULLCFG" then return true, M.pullcfg() end
     if line == "R:BIND" then return true, M.bind() end
     if line == "R:BOOTMODE" then return true, M.get_bootmode() end
     if line == "W:CLRPULL" then return true, M.clr_pull() end

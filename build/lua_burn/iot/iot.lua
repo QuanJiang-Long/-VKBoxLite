@@ -927,6 +927,9 @@ if not lk then return false, "vkboxlite_link 不可用" end
 
 
 if not lk.S.on_apply then lk.S.on_apply = platform_on_apply end
+
+
+if _G.vkbox_free_cmd then pcall(_G.vkbox_free_cmd, "platform") end
 lk.start()
 lk.request_report()
 S.pull.state = "done"

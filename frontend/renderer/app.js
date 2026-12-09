@@ -1015,12 +1015,15 @@ async function waitPullDone() {
       // 平台绑定面板刷新一次: 连接状态/版本号/最近一条 RPC 应答都在那
       // (平台到底认没认, 现场看这里最快, 不用去后台翻)
       readBind();
-      // quiet=true: 静默填表单, 避免 ds_pull 是空(首次进 platform 还没推)
-      // 时弹「尚未保存过配置」误导用户以为配置没生效
-      await readCfg(true);
-      // 进 platform 时设备已被 ctrl 强制切到 MQTT 自动档, 不重读的话
-      // MQTT 页那个手动档开关还停在旧状态, 和设备实际用的档位不一致
-      readMqtt(true);
+      // ⚠️ 2026-12-09: platform 档设备侧【不加载命令层】(69KB 要让给平台链路,
+      //   否则 mqtt.create 拿不到连续块 → 永远连不上)。R:CFG / R:MQTT 都是命令层
+      //   才有的, 这里不去撞它, 改用一句说明: 配置以平台下发为准。
+      const ph = document.getElementById('pCfgSrcHint');
+      if (ph) {
+        ph.hidden = false;
+        ph.textContent = 'platform 档不读本机配置表（内存留给平台链路），以平台下发为准';
+        ph.style.color = '#999';
+      }
       return true;
     }
     // 34-fix: 兼容旧固件可能回的失败态, 说清楚是"配置本身不适用"还是"没连上"
