@@ -104,7 +104,7 @@ function renderCfgSrcHint(slot) {
   const h = el.cfgSrcHint;
   if (slot === 'pull') {
     h.hidden = false;
-    h.textContent = '当前显示的是平台拉取的配置（ds_pull）；平台下次下发会覆盖本地改动 ——本页只读';
+    h.textContent = '当前显示的是平台下发的配置（ds_pull）；平台下次下发（config.apply）会覆盖本地改动 ——本页只读';
     h.style.color = '#b06a00';
   } else if (slot === 'default') {
     h.hidden = false;
@@ -272,75 +272,62 @@ async function readCfgSilent() {
   } catch (e) { /* 静默: 失败不打扰, 下次再试 */ }
 }
 
-// 拉取配置：从平台拉 485 配置并回填表单（不自动保存，由用户点保存生效）
-//   ① 有平台主动下发的待确认配置时，直接读设备已解析好的那份，
-//      跳过 W:PULLCFG 握手（否则把已解析好的结果冲掉，白等 20s+15s）
-//   ② 否则 W:PULLCFG 发起，轮询 R:PULLCFG 直到 done/fail
-//   ③ done 后回填 串口参数 + 寄存器表 + MQTT 上报/下行 topic
+// 平台档的「重新上报」。
+// ⚠️ 2026-12: 新协议 $vkbox/v1 没有"拉取握手"了 —— 设备一连上就发
+//   config.report + node.register, 平台按需下发 config.apply, 设备收到后
+//   自己落盘 + 软重启。所以这个按钮不是"拉配置", 而是:
+//     ① 让设备重新上报一次(W:PULLCFG → iot.pull_start → request_report),
+//        平台收到新的 report 才会再发一份 config.apply;
+//     ② 把当前链路/版本状态读回来, 让用户知道"到底连上没有、平台推没推"。
 async function pullCfg() {
   if (S.pullBusy) return;
-  // 拉取链路要求设备订着平台的 /sys/thing/gw/config/get/{sn}，只有
-  // poll（拉取配置）档才订这条（手动档只订用户填的那一条，见 build_subs）。
-  // 在手动档下发只会白等 20s 建连 + 15s 超时，所以按模式拦，不按 mqManual 拦
-  // —— mqManual 是 MQTT 页自己的档位开关，和 485 运行模式是两件事
+  // 平台档的链路只在 platform 档起; 手动档连的是用户自己的 broker,
+  //   这条链路根本不存在, 点了只会白等 —— 按模式拦。
   if (!isPlatform(S.mode)) {
-    const msg = '拉取配置需要在「platform（拉取配置）」模式下进行，请先切换运行模式';
+    const msg = '「重新上报」只在「platform（平台）」模式下可用，请先切换运行模式';
     status(msg, false);
     toast(msg);
     return;
   }
-  if (!await guardUnsaved(S.cfgDirty, '485', '保存配置', () => { S.cfgSnap = null; })) return;
   S.pullBusy = true;
   const btn = el.btnPullCfg;
   const oldText = btn ? btn.textContent : '';
-  if (btn) { btn.textContent = '拉取中…'; btn.disabled = true; }
+  if (btn) { btn.textContent = '上报中…'; btn.disabled = true; }
   const restore = () => {
     S.pullBusy = false;
     if (btn) { btn.textContent = oldText; }
     syncPullCfgBtn();
   };
   try {
-    await sendCmd(Protocol.Enc.pullCfg(), 'PULLCFG', 8000);
-    // 设备端要先连 MQTT(PULL_CONNECT_MS=20s)再等平台下发(PULL_TIMEOUT_MS=15s),
-    // 所以这里按总时长轮询, 不能用固定次数
-    let r = null;
-    const t0 = Date.now();
-    while (Date.now() - t0 < 55000) {
-      r = await sendCmd(Protocol.Enc.pullCfgStat(), 'PULLCFG', 5000);
-      if (r.data && r.data.state !== 'connecting' && r.data.state !== 'helloing'
-          && r.data.state !== 'waiting') break;
-      await new Promise(res => setTimeout(res, 1000));
-    }
-    const d = r && r.data;
-    if (!d || d.state !== 'done') {
-      status('拉取失败：' + ((d && d.msg) || '未知原因'), false);
-      toast('拉取失败：' + ((d && d.msg) || '未知原因'));
+    // 没绑定就上报不出去(链路的 host/凭据全在 vb_bind 里), 先说清楚
+    const br = await sendCmd(Protocol.Enc.readBind(), 'BIND', 5000);
+    const bd = (br && br.data) || {};
+    if (!bd.paired) {
+      status('设备还没绑定平台：先在「平台绑定」面板写入凭据，再上报', false);
+      toast('未绑定平台，无法上报');
       return;
     }
-    fillFormFromPlatform(d, cfgPrefix());  // Step 2f: 传 pre, 填当前 tab 内的元素
-    // 不用在这里切 MQTT 档位了: poll（拉取配置）模式下设备侧 ctrl 已经强制
-    // 自动档(manual_on=false)，MQTT 页读一次就是这个状态
-    snapClean();                       // 拉回来的值成为新基线，不再是「未保存」
-    snapMqClean();
-    const skipped = toArr(d.skipped).length;
-    const n = toArr(d.poll && d.poll.regs).length;
-    // 平台把中文 name 按 GBK 下发时设备判为非法 UTF-8, 会自动把别名退回 id。
-    // 必须说出来, 否则用户只会看见别名栏莫名其妙变成了 id
-    const renamed = toArr(d.renamed).filter(x => typeof x === 'string' && x.trim());
-    const renamedTip = renamed.length
-        ? '，' + renamed.length + ' 个平台别名不可用已退用 id（' + renamed.join('、') + '，中文需平台改 UTF-8）'
-        : '';
-    // 设备端解析成功即自动落盘并生效，也自动回执 U6。回声里说出来，
-    // 否则用户不知道刚才那一下已经把设备改了
-    const autoTip = d.autosaved
-        ? '，设备已自动保存并生效、已回执平台'
-        : '，未自动保存（需检查设备日志）';
-    status('已拉取 ' + n + ' 个寄存器' + (skipped ? '，忽略 ' + skipped + ' 条' : '')
-           + renamedTip + autoTip, true);
-    toast(d.autosaved ? '配置已拉取并自动保存生效' : '配置已拉取，但未能自动保存');
+    await sendCmd(Protocol.Enc.pullCfg(), 'PULLCFG', 8000);
+    // 只等链路连上(最多 25s), 不等"配置已下发" —— 下发是平台侧的异步动作,
+    //   设备收到后会自动落盘并重启, 前端在这里干等没有意义。
+    let d = null;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 25000) {
+      const r = await sendCmd(Protocol.Enc.pullCfgStat(), 'PULLCFG', 5000);
+      d = (r && r.data) || d;
+      if (d && d.state && d.state !== 'connecting') break;
+      await new Promise(res => setTimeout(res, 1000));
+    }
+    const conn = !!(d && d.state === 'done');
+    const tip = conn
+      ? '已向平台重新上报；等待下发（平台下发后设备自动落盘并重启轮询）'
+      : '还没连上平台：' + ((d && d.msg) || '请检查绑定凭据与网络');
+    status(tip, conn);
+    toast(conn ? '已上报，等待平台下发' : tip);
+    await readBind();
   } catch (e) {
-    status('拉取失败：' + e.message, false);
-    toast('拉取失败：' + e.message);
+    status('上报失败：' + e.message, false);
+    toast('上报失败：' + e.message);
   } finally {
     restore();
   }
@@ -376,6 +363,14 @@ function pickBindFields(o) {
 
 function bindHint(msg) {
   if (el.pBindHint) el.pBindHint.textContent = msg;
+}
+
+// 平台绑定状态的一格。空值显示 '--'；bad=true 标红(未连接/落后/被拒/有失败)。
+function bindRow(id, v, bad) {
+  const e = document.getElementById(id);
+  if (!e) return;
+  e.textContent = (v === undefined || v === null || v === '') ? '--' : String(v);
+  e.classList.toggle('bad', !!bad);
 }
 
 async function writeBind() {
@@ -436,13 +431,34 @@ async function readBind() {
       if (t.tele) lines.push('上报: ' + t.tele);
       if (t.result) lines.push('回执: ' + t.result);
       if (t.request) lines.push('请求: ' + t.request);
+      if (t.resp) lines.push('应答: ' + t.resp);
       if (lines.length) {
         bindHint('已绑定 ' + (d.bindingId || '') + ' · ' + (d.host || '') + ':' + (d.port || '')
           + ' · ' + lines.join('  |  '));
       }
-      status('设备已绑定平台（' + (d.bindingId || '') + '）', true);
+      // 2026-12-09: R:BIND 一直带着 $vkbox/v1 的同步状态(connected/subscribed/
+      //   revision/appliedVersion/desired_version/last_rpc/applied/failed),
+      //   以前前端全丢了, 现场只能看 bindingId 猜"平台认没认"。这里逐项显示。
+      const appliedN = d.appliedVersion || 0;
+      const desired = d.desired_version;
+      const behind = !!desired && Number(desired) > Number(appliedN);
+      bindRow('pBindNode', (d.nodeKey || '') + (d.nodeSn ? ' / ' + d.nodeSn : ''));
+      bindRow('pBindCred', 'v' + (d.credVer || 1));
+      bindRow('pBindLink', d.connected
+        ? (d.subscribed ? '已连接 · 已订阅' : '已连接 · 未订阅')
+        : '未连接', !d.connected);
+      bindRow('pBindRev', d.revision || 0);
+      bindRow('pBindVer', behind ? (appliedN + ' / 平台要 ' + desired) : String(appliedN), behind);
+      bindRow('pBindRpc', d.last_rpc
+        ? ((d.last_rpc + ' ' + (d.last_rpc_status || '') + ' ' + (d.last_rpc_code || '')).trim())
+        : '', d.last_rpc_status === 'rejected');
+      bindRow('pBindCnt', (d.applied || 0) + ' 成功 / ' + (d.failed || 0) + ' 失败', (d.failed || 0) > 0);
+      status('设备' + (d.connected ? '已连上平台' : '已绑定但没连上平台')
+        + '（' + (d.bindingId || '') + '）', !!d.connected);
     } else {
       bindHint('未绑定');
+      ['pBindNode', 'pBindCred', 'pBindLink', 'pBindRev', 'pBindVer', 'pBindRpc', 'pBindCnt']
+        .forEach(id => bindRow(id, ''));
       status('设备未绑定平台，请先写入绑定凭据', false);
     }
   } catch (e) {
@@ -725,6 +741,13 @@ async function saveCfg() {
     if (bad) { toast(bad); status('配置无效：' + bad, false); return; }
     const regs = collectRegs(pre);
     if (regs.length === 0) { toast('参数列表为空，请先添加寄存器'); return; }
+    // 设备端硬上限: firmware/core/config.lua 的 MAX_REGS = 128(按【行】算,
+    //   一行可以带多个地址)。以前这里不查, 表一旦超了要等整轮上传跑完才从
+    //   设备回来一句 "too many regs" —— 白等串口, 用户还以为是上传坏了。
+    if (regs.length > 128) {
+      const msg = '寄存器表有 ' + regs.length + ' 行，超过设备上限 128 行（请拆成多台或合并地址）';
+      toast(msg); status('配置无效：' + msg, false); return;
+    }
     // 标识符重复拦在这一步(不给确认)。设备端的数据点【按标识符当键】存
     // (firmware/data/collector.lua 的 dataCache[alias])，两个点同名 = 只有一格，
     // 后采到的顶掉先采到的：R:VAL 少一个点、前端两行显示同一个值、U4 只上报一个。
@@ -777,6 +800,19 @@ async function saveCfg() {
       toast('保存成功，设备重启中');
       await waitDeviceBack();
       await readMode();
+      // ⚠️ 2026-12(设备端口径): 落盘成功那一刻, svc/apply.lua 的 reboot_now
+      //   会把 boot_mode 对齐到【当前运行档】—— "跟随"只发生在保存这一刻,
+      //   单纯切档 W:MODE 不写 boot_mode。所以保存后必须回读开机档:
+      //   · 用户之前在开机下拉里改过但没保存(dirty): 那份选择已被设备覆盖,
+      //     先把 dirty 清掉再读, 否则 readBootMode 的"脏不同步"保护会让界面
+      //     一直显示一个已经失效的选择。
+      //   · 结果要明说, 不能让用户以为"运行 A / 开机 B"还成立。
+      const bootWasDirty = !!S.bootDirty;
+      S.bootDirty = false;
+      await readBootMode();
+      const bmLabel = MODE_LABEL[S.bootMode] || S.bootMode || '--';
+      status('配置已保存并重启完成；开机默认模式已跟随当前档 = ' + bmLabel
+        + (bootWasDirty ? '（你之前未保存的开机档选择已被设备覆盖）' : ''), true);
     } catch (e) {
       const msg = cfgErr(e.message);
       // 保存失败 = 设备那份一个字没动 (cfg.lua 的 kv_set 写不进去就早返回,

@@ -32,7 +32,8 @@ assertEq(/id="pMqttHint"\s+class="push-banner push-banner-warn"/.test(indexHtml)
   'pMqttHint 元素存在 + 类名正确');
 
 // 测 2: pMqttHint 包含文字 + 知道了按钮
-assertEq(/id="pMqttHintText"[^>]*>MQTT 未连接, 无法拉取配置/.test(indexHtml), true,
+//   2026-12: 文案随协议更新 —— 平台档不再是"拉配置", 而是"连平台 + 等下发"
+assertEq(/id="pMqttHintText"[^>]*>没连上平台/.test(indexHtml), true,
   'pMqttHintText 文字正确');
 assertEq(/id="pBtnMqttHintIgnore"[^>]*>知道了/.test(indexHtml), true,
   'pBtnMqttHintIgnore 知道了按钮存在');
@@ -40,7 +41,7 @@ assertEq(/id="pBtnMqttHintIgnore"[^>]*>知道了/.test(indexHtml), true,
 // 测 3: pPullOkHint 存在 + push-banner-ok 类
 assertEq(/id="pPullOkHint"\s+class="push-banner push-banner-ok"/.test(indexHtml), true,
   'pPullOkHint 元素存在 + 类名正确');
-assertEq(/id="pPullOkHintText"[^>]*>已从平台拉取配置/.test(indexHtml), true,
+assertEq(/id="pPullOkHintText"[^>]*>已连接平台/.test(indexHtml), true,
   'pPullOkHintText 文字正确');
 assertEq(/id="pBtnPullOkIgnore"[^>]*>知道了/.test(indexHtml), true,
   'pBtnPullOkIgnore 知道了按钮存在');

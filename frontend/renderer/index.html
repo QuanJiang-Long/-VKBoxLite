@@ -293,7 +293,7 @@ body.mq-manual .auto-only{display:none !important;}
                     <div class="form-row">
                         <label>服务器地址</label>
                         <input id="hMqHost" type="text" placeholder="如 dz.voltkun.com 或 192.168.1.10">
-                        <span class="hint">拉取配置前先在这里配好</span>
+                        <span class="hint">manual 档自动上报用的连接；platform 档用「平台绑定」那套凭据</span>
                     </div>
                     <div class="form-row">
                         <label>端口</label>
@@ -345,8 +345,8 @@ body.mq-manual .auto-only{display:none !important;}
                             <div class="m-state" id="msPoll"></div>
                         </div>
                         <div class="mode-card" id="mcPollpull" data-mode="platform">
-                            <div class="m-title">platform（拉取配置）</div>
-                            <div class="m-desc">进入即向平台要配置<br>寄存器表和 MQTT 全部由平台下发</div>
+                            <div class="m-title">platform（平台）</div>
+                            <div class="m-desc">连 $vkbox/v1 平台<br>配置由平台下发（config.apply）</div>
                             <div class="m-state" id="msPollpull"></div>
                         </div>
                         <div class="mode-card" id="mcSniff" data-mode="sniff">
@@ -355,17 +355,17 @@ body.mq-manual .auto-only{display:none !important;}
                             <div class="m-state" id="msSniff"></div>
                         </div>
                     </div>
-                    <p class="hint" style="margin-top:14px;line-height:1.7;">点卡片即选中并立即切换；切换时设备会先停掉旧模式再启动新模式（互斥）。<b>手动配置</b>用你手配的寄存器表和 MQTT；<b>拉取配置</b>进入后自动向平台 hello 拉取，两套配置各自独立存放、互不覆盖</p>
+                    <p class="hint" style="margin-top:14px;line-height:1.7;">点卡片即选中并立即切换；切换时设备会先停掉旧模式再启动新模式（互斥）。<b>manual</b> 用你手配的寄存器表和<b>你自己的 MQTT</b>；<b>platform</b> 连 <b>$vkbox/v1</b> 平台，设备上报后由平台下发配置（<code>config.apply</code>），收到即自动落盘并软重启，两套配置各自独立存放、互不覆盖。<b>切换本身不会改开机默认模式</b>。</p>
                     <div class="form-row" style="margin-top:16px;">
                         <label>开机默认模式</label>
                         <select id="selBootMode">
                             <option value="idle">idle（不主动采，推荐）</option>
                             <option value="manual">manual（手动配置，开机即轮询）</option>
-                            <option value="platform">platform（拉取配置，开机即拉取）</option>
+                            <option value="platform">platform（平台，开机即连平台等下发）</option>
                             <option value="sniff">sniff（开机即旁听）</option>
                         </select>
                         <button id="btnSaveBoot" class="primary">保存</button>
-                        <span class="hint">掉电重启后生效</span>
+                        <span class="hint">掉电重启后生效；保存配置时设备会把开机档自动对齐到当前运行档</span>
                     </div>
                 </div>
 
@@ -564,7 +564,7 @@ body.mq-manual .auto-only{display:none !important;}
                 <div class="serial-pane active" id="sp-p-s1">
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:4px 0;">
                     <button id="pBtnReadCfg">读取配置</button>
-                    <button id="pBtnPullCfg" title="从 MQTT 平台重新拉取 485 配置到「拉取配置」槽（ds_pull）">重新拉取</button>
+                    <button id="pBtnPullCfg" title="让设备重新向平台上报一次（config.report / node.register）—— 平台据此决定是否重新下发配置；设备收到 config.apply 会自动落盘并软重启">重新上报</button>
                     <span class="hint" id="pCfgSrcHint" hidden></span>
                     <!-- Step 2e+: 平台档 485 配置只做显示, "保存配置" 按钮藏掉,
                          平台档由设备从 MQTT 平台拉取, 不允许用户手动保存 -->
@@ -574,13 +574,13 @@ body.mq-manual .auto-only{display:none !important;}
                      切换 mode 前的拦截已撤掉, 这里用横条提示代替, 进入面板才看得到.
                      「知道了」点掉本会话; 切走再回来还会再弹 (状态没变) -->
                 <div id="pMqttHint" class="push-banner push-banner-warn" hidden>
-                    <span id="pMqttHintText">MQTT 未连接, 无法拉取配置. 请到 MQTT 配置子段检查 host/port</span>
+                    <span id="pMqttHintText">没连上平台, 收不到平台下发的配置. 请检查「平台绑定」凭据和网络</span>
                     <button id="pBtnMqttHintIgnore" class="push-ignore">知道了</button>
                 </div>
                 <!-- 33-fix: 拉取成功提示. waitPullDone 等到轮询起来时显示, 一次性,
                      切到其他 tab 不再显示, 切回 platform 也不重弹 (类比 pushIgnored) -->
                 <div id="pPullOkHint" class="push-banner push-banner-ok" hidden>
-                    <span id="pPullOkHintText">已从平台拉取配置, 开始轮询</span>
+                    <span id="pPullOkHintText">已连接平台，等待平台下发配置（下发后设备自动落盘并重启轮询）</span>
                     <button id="pBtnPullOkIgnore" class="push-ignore">知道了</button>
                 </div>
                 <div id="pPushBanner" class="push-banner" hidden>
@@ -708,6 +708,18 @@ body.mq-manual .auto-only{display:none !important;}
                         <button id="pBtnBind" class="primary">写入绑定</button>
                         <span class="hint" id="pBindHint">未查询</span>
                     </div>
+                    <!-- 2026-12-09: $vkbox/v1 同步状态。设备 R:BIND 一直报这些字段,
+                         以前界面全丢了 —— 现场"平台到底认没认"只能去后台翻。
+                         pBindHint 那行放 bindingId/host/5 条 topic(太长), 这里放判据。 -->
+                    <div class="kv-grid" style="margin-top:12px;">
+                        <div class="kv"><b>节点</b><span id="pBindNode">--</span></div>
+                        <div class="kv"><b>凭据版本</b><span id="pBindCred">--</span></div>
+                        <div class="kv"><b>MQTT 链路</b><span id="pBindLink">--</span></div>
+                        <div class="kv"><b>配置修订</b><span id="pBindRev">--</span></div>
+                        <div class="kv"><b>已应用版本</b><span id="pBindVer">--</span></div>
+                        <div class="kv"><b>最近一条应答</b><span id="pBindRpc">--</span></div>
+                        <div class="kv"><b>下发成功/失败</b><span id="pBindCnt">--</span></div>
+                    </div>
                 </div>
                 <div class="panel">
                     <div class="panel-title">状态</div>
@@ -741,7 +753,7 @@ body.mq-manual .auto-only{display:none !important;}
                 <div class="serial-pane active" id="sp-s1">
                 <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;padding:4px 0;">
                     <button id="btnReadCfg">读取配置</button>
-                    <button id="btnPullCfg" title="从 MQTT 平台重新拉取 485 配置到「拉取配置」槽（ds_pull）">重新拉取</button>
+                    <button id="btnPullCfg" title="让设备重新向平台上报（config.report / node.register）">重新上报</button>
                     <!-- 配置来源提示。拉取档下表单显示的是平台那份（ds_pull），
                          改动只写手配槽（ds_pull 不动），必须说出来否则用户改了没反应 -->
                     <span class="hint" id="cfgSrcHint" hidden></span>

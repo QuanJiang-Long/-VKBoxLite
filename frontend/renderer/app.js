@@ -506,10 +506,10 @@ async function togglePort() {
   if (S.sniffTabActive) setInferWatch(true);
 }
 
-// 拉取配置按钮: 只在「poll（拉取配置）」模式出现。
-// 手动配置模式下整行藏掉而不是置灰 —— 手动档用自己手配的寄存器表, 页面上
-// 摆一个点不动的拉取按钮只会让人猜"是不是我哪里没配对"。
-// （设备侧手动档不订平台 config/get topic, 硬点只会白等 35s 超时）
+// 「重新上报」按钮: 只在 platform 档出现。
+// 手动配置模式下整行藏掉而不是置灰 —— 手动档连的是用户自己的 broker,
+// 页面上摆一个点不动的按钮只会让人猜"是不是我哪里没配对"。
+// (设备侧 platform 档才有 $vkbox/v1 链路, 手动档硬点只会白等)
 function syncPullCfgBtn() {
   const b = el.btnPullCfg;
   if (!b) return;
@@ -517,7 +517,7 @@ function syncPullCfgBtn() {
   const show = S.open && isPlatform(S.mode);
   b.style.display = show ? '' : 'none';
   b.disabled = !show;
-  b.title = '从 MQTT 平台重新拉取 485 配置到「拉取配置」槽（ds_pull）';
+  b.title = '让设备重新向平台上报（config.report / node.register），平台据此决定是否重新下发配置';
 }
 
 // 断连后把"从设备读来的值"清空 (2026-10)
@@ -637,7 +637,7 @@ function setPortState(open, path) {  S.open = open;
     const blocked = !open || isPlatform(S.mode) || S.mode === 'sniff';
     el.btnImport.disabled = blocked;
     el.btnImport.title = !open ? '请先连接串口' :
-      isPlatform(S.mode) ? '平台档配置从 MQTT 平台拉取，不能导入' :
+      isPlatform(S.mode) ? '平台档配置由平台下发（config.apply），不能导入' :
       S.mode === 'sniff' ? 'sniff 档无表单可导入, 请切到手动档' :
       S.mode === 'idle' ? '导入配置文件 (.json / .csv)；大表建议在 idle 下保存后再切 manual' :
       '导入配置文件 (.json / .csv)';
@@ -834,17 +834,19 @@ async function readInfo() {
 //=====================================================================
 // 运行模式
 //=====================================================================
-// pollpull 档的拉取进度文案。设备侧 ctrl.status() 的 pull 段来自
-// iot.pull_status(): connecting(等 MQTT 建连) / helloing(发自述) /
-// waiting(等平台下发) / done / fail。返回 null = 没在拉, 由调用方显示"运行中"
+// pollpull 档的链路文案。设备侧 ctrl.status() 的 pull 段来自 iot.pull_status():
+// ⚠️ 2026-12: 老平台的拉取状态机(helloing/waiting)整段退役, 新协议 $vkbox/v1 下
+//   平台档只有两个状态 —— connecting(连 MQTT 中) / done(连上了)。
+//   "done" **不等于**"配置已拉取生效": 设备上报后平台按需下发 config.apply,
+//   设备收到才落盘并软重启。所以文案必须区分"连上平台"和"配置已下发"。
+// 返回 null = 没在切换, 由调用方显示"运行中"
 function pullStateText(pull, pollRunning) {
-  if (!pull || !pull.state) return pollRunning ? null : '待拉取';
-  if (pull.state === 'done' || pollRunning) return null;
-  if (pull.state === 'fail') return '拉取失败：' + (pull.msg || '');
-  if (pull.state === 'connecting') return '拉取中（连接 MQTT）…';
-  if (pull.state === 'helloing') return '拉取中（自述 hello）…';
-  if (pull.state === 'waiting') return '拉取中（等平台下发）…';
-  return '拉取中…';
+  if (!pull || !pull.state) return pollRunning ? null : '待连接平台';
+  if (pull.state === 'connecting') return '连接平台中…';
+  if (pull.state === 'done') return pollRunning ? null : '已连平台，等待下发';
+  if (pull.state === 'fail') return '连接失败：' + (pull.msg || '');
+  if (pull.state === 'apply_fail') return '下发配置应用失败：' + (pull.msg || '');
+  return pollRunning ? null : '连接平台中…';
 }
 
 function renderMode() {
@@ -968,7 +970,7 @@ function syncTabs() {
     const blocked = !S.open || isPlatform(mode) || mode === 'sniff';
     el.btnImport.disabled = blocked;
     el.btnImport.title = !S.open ? '请先连接串口' :
-      isPlatform(mode) ? '平台档配置从 MQTT 平台拉取，不能导入' :
+      isPlatform(mode) ? '平台档配置由平台下发（config.apply），不能导入' :
       mode === 'sniff' ? 'sniff 档无表单可导入, 请切到手动档' :
       mode === 'idle' ? '导入配置文件 (.json / .csv)；大表建议在 idle 下保存后再切 manual' :
       '导入配置文件 (.json / .csv)';
@@ -989,60 +991,53 @@ function syncTabs() {
   if (!show[activeId]) activateTab('tab0');
 }
 
-// 等 pollpull 的平台配置拉取落地。设备侧 ctrl.status() 的 pull 段来自
-// iot.pull_status(): connecting -> helloing -> waiting -> done / fail。
-// R:MODE 一秒钟轮一次就够(建连 20s + 等下发 15s 是设备侧的粗粒度等待,
-// 前端问得太频只是占串口)
+// 等 platform 档的 MQTT 链路连上。
+// ⚠️ 2026-12: 新协议 $vkbox/v1 没有"拉取"这回事 —— 设备连上就发 config.report
+//   和 node.register, 平台按需下发 config.apply; 设备收到后【自己落盘 + 软重启】。
+//   所以这里只等 pull.state==='done'(链路已连), 文案只能说"等待下发",
+//   不能说"已拉取并生效"(那种说法在 v21 之前的 hello/snapshot 协议下才成立)。
 async function waitPullDone() {
   const t0 = Date.now();
   while (Date.now() - t0 < 55000) {
     await readMode();
-    const pull = (S.modeStat && S.modeStat.pull) || {};
-    const polling = !!((S.modeStat || {}).poll || {}).running;
+    const st = S.modeStat || {};
+    const pull = st.pull || {};
     // 35c-fix: 用户已切走 (applyMode 让 idle 能在 waitPullDone 期间也响应),
     //   设备模式已经不是 platform, 静默返回, 不弹"拉取失败/超时"误提示.
-    //   设备可能根本就没收到完整的 platform 流程, 提示只会让用户困惑
-    if ((S.modeStat || {}).mode !== 'platform') return false;
-    // 33-fix 设备端撤掉了 MQTT 拦截, 轮询立即起来 (用 ds_pull 旧/空配置),
-    //   所以 polling=true 不再代表拉取成功. 改用 pull.state === 'done' 判断
-    //   (设备端 auto_apply 完成才置 'done', 此时新配置已落盘 + 已重启轮询)
+    if (st.mode !== 'platform') return false;
+    // done = 链路连上了(订阅成功)。之后是平台异步下发, 不由前端等。
     if (pull.state === 'done') {
-      status('平台配置已拉取并生效，开始轮询', true);
-      toast('已切换到 platform（拉取配置）模式，开始轮询');
-      // 33-fix: 拉取成功, 设置横幅 pending 标记. 渲染器看到 tabPlatform 激活
-      // 且未 dismiss 就会显示 pPullOkHint
+      status('已连接平台，等待平台下发配置（下发后设备自动落盘并重启轮询）', true);
+      toast('已进入 platform 模式，等待平台下发配置');
+      // 33-fix: 成功横幅 pending 标记. 渲染器看到 tabPlatform 激活且未 dismiss 就显示
       S.platformPullOkPending = true;
       renderPlatformHints();
+      // 平台绑定面板刷新一次: 连接状态/版本号/最近一条 RPC 应答都在那
+      // (平台到底认没认, 现场看这里最快, 不用去后台翻)
+      readBind();
       // quiet=true: 静默填表单, 避免 ds_pull 是空(首次进 platform 还没推)
       // 时弹「尚未保存过配置」误导用户以为配置没生效
-      await readCfg(true);   // 表单回填成平台那份, 否则用户看到的还是手配的
+      await readCfg(true);
       // 进 platform 时设备已被 ctrl 强制切到 MQTT 自动档, 不重读的话
       // MQTT 页那个手动档开关还停在旧状态, 和设备实际用的档位不一致
       readMqtt(true);
       return true;
     }
-    // 轮询起来了但拉取还没完成 (常见: MQTT 未连接, host/port 没配)
-    //   等拉取自动完成. 55s 后超时 waitPullDone 会返回 false, 不显示绿条
-    if (polling && pull.state !== 'done') {
-      // 静默继续等
-    }
+    // 34-fix: 兼容旧固件可能回的失败态, 说清楚是"配置本身不适用"还是"没连上"
     if (pull.state === 'fail') {
-      status('平台配置拉取失败：' + (pull.msg || '未知原因'), false);
-      toast('拉取失败：' + (pull.msg || '未知原因') + '，模式已退回，可重试');
+      status('连接平台失败：' + (pull.msg || '未知原因'), false);
+      toast('连接平台失败：' + (pull.msg || '未知原因') + '，可点「重新上报」再试');
       return false;
     }
-    // 34-fix: 拉取到了但应用失败 (auto_apply 失败: 配置不合法/存不下)
-    //   单独区分 apply_fail 和 fail: 前者说明 MQTT 是通的, 是平台推的配置
-    //   本身有问题; 后者是网络/超时. 给用户更精确的提示
     if (pull.state === 'apply_fail') {
-      status('拉取到配置但应用失败：' + (pull.msg || '未知原因'), false);
-      toast('平台配置不适用：' + (pull.msg || '未知原因') + '，轮询未启动，可联系平台管理员修正');
+      status('平台下发的配置应用失败：' + (pull.msg || '未知原因'), false);
+      toast('平台配置不适用：' + (pull.msg || '未知原因') + '，请联系平台管理员修正配置');
       return false;
     }
     await sleep(1000);
   }
-  status('拉取超时：平台未在 55 秒内下发配置', false);
-  toast('拉取超时，可点「重新拉取」再试');
+  status('55 秒内没连上平台：检查绑定凭据与网络', false);
+  toast('没连上平台，可在「平台绑定」里查状态');
   return false;
 }
 
@@ -1077,17 +1072,17 @@ async function applyMode(mode) {
   //   切回 platform 时会被 34-fix 当成"已有旧配置"直接起, 不重新拉,
   //   这跟用户预期(切走就作废)不符
   if ((isManual(mode) || mode === 'sniff') && isPlatform(S.mode)) {
-    const msg = '当前显示的是平台拉取配置 (ds_pull)。切换到「' + (MODE_LABEL[mode] || mode) +
+    const msg = '当前显示的是平台下发的配置 (ds_pull)。切换到「' + (MODE_LABEL[mode] || mode) +
       '」后, 切回 platform 档时是否清空这份配置?\n\n' +
-      '• 勾选: 切档同时清空 ds_pull, 切回 platform 时重新从平台拉取\n' +
-      '• 取消勾选: 保留 ds_pull, 切回 platform 时直接用旧配置起轮询';
+      '• 勾选: 切档同时清空 ds_pull, 切回 platform 时向平台重新上报、等它重新下发\n' +
+      '• 取消勾选: 保留 ds_pull, 切回 platform 时先用这份旧配置起轮询';
     const r = await askConfirmCheck(msg, '切换运行模式',
-      { label: '清空平台拉取配置 (ds_pull)', checked: true });
+      { label: '清空平台下发的配置 (ds_pull)', checked: true });
     if (!r.ok) return;
     if (r.checked) {
       // 38-fix: 先发 W:CLRPULL 清 ds_pull, 再发 W:MODE 切档. 即便
       //   W:CLRPULL 失败也继续切档 (设备端会用旧 ds_pull 起轮询, 用户
-      //   可在 platform 面板点"重新拉取"补救), 弹个 toast 提示一下
+      //   可在 platform 面板点"重新上报"补救), 弹个 toast 提示一下
       try {
         await sendCmd(Protocol.Enc.clrPull(), 'CLRPULL', 5000);
       } catch (e) {
@@ -1262,12 +1257,33 @@ async function applyMode(mode) {
 
 async function saveBootMode() {
   const v = el.selBootMode.value;
+  // 别把 pollpull 这种内部模式名直接糊到用户脸上
+  const label = MODE_LABEL[v] || v;
+  // ⚠️ 2026-12: 设备端 W:BOOTMODE 除了改开机档, 还会【顺手清掉别的档的配置】
+  //   (firmware/cfg.lua set_boot_mode, 同一时刻只留该档的配置省内存):
+  //     设 manual   → 清 平台配置(ds_pull) + sniff 推断表(ds_infer)
+  //     设 platform → 清 手动配置(ds_poll) + sniff 推断表(ds_infer)
+  //     设 sniff    → 清 手动配置(ds_poll) + 平台配置(ds_pull)
+  //     设 idle     → 只改值, 不碰任何配置
+  //   以前界面上一个字都没写: 用户只是想"开机进 manual", 结果手一抖点成
+  //   platform, 手动那份 60 点表就没了。必须先说清。
+  const wipe = {
+    manual: ['平台配置 (ds_pull)', 'sniff 推断表 (ds_infer)'],
+    platform: ['手动配置 (ds_poll)', 'sniff 推断表 (ds_infer)'],
+    sniff: ['手动配置 (ds_poll)', '平台配置 (ds_pull)'],
+  }[v];
+  if (wipe) {
+    const msg = '把开机默认模式设为「' + label + '」时，设备会顺带清空：\n\n• ' +
+      wipe.join('\n• ') + '\n\n（设备同一时刻只留该档的配置；设「idle」不动任何配置。）\n\n继续吗？';
+    if (!await askConfirm(msg, '设置开机默认模式')) return;
+  }
   try {
-    await sendCmd(Protocol.Enc.bootMode(v), 'BOOTMODE');
-    // 别把 pollpull 这种内部模式名直接糊到用户脸上
-    const label = MODE_LABEL[v] || v;
-    status('开机默认模式已设为 ' + label + '（重启后生效）', true);
-    toast('开机默认模式：' + label);
+    const r = await sendCmd(Protocol.Enc.bootMode(v), 'BOOTMODE');
+    const cleared = (r && r.data && typeof r.data === 'object' && r.data.cleared)
+      ? String(r.data.cleared).replace(/\+/g, '、') : '';
+    const clearTip = cleared ? '；已清空 ' + cleared : '';
+    status('开机默认模式已设为 ' + label + '（重启后生效）' + clearTip, true);
+    toast('开机默认模式：' + label + clearTip);
     // 同步 dirty 基线: 保存成功, 当前值变干净。设备值也更新, selBootMode = 设备值
     S.bootMode = v;
     snapBootClean();
@@ -2780,7 +2796,7 @@ if (el.selBootMode) el.selBootMode.onchange = refreshBootDirty;
 const MODE_LABEL = {
   idle: '空闲 idle',
   manual: 'manual（手动配置）',
-  platform: 'platform（拉取配置）',
+  platform: 'platform（平台）',
   sniff: '旁听 sniff'
 };
 // 切回空闲时设备会顺带复位用户配置, 确认弹窗里要多说一段。

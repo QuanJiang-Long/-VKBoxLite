@@ -110,8 +110,9 @@ assertTrue(!/\|\|\s*S\.mode\s*===\s*'idle'/.test(appJs), 'idle 不在导入禁�
 assertTrue(!/\|\|\s*mode\s*===\s*'idle'/.test(appJs), 'syncTabs 里 idle 也不在禁用条件里');
 assertTrue(!/blocked\s*=\s*!open\s*\|\|\s*S\.mode\s*===\s*'idle'/.test(appJs), 'idle 档允许导出');
 
-// platform 档禁用导入
-const platformImportGuard = /isPlatform.*平台档配置从 MQTT 平台拉取/s.test(appJs);
+// platform 档禁用导入 (2026-12: 文案改为"配置由平台下发（config.apply）",
+//   因为老协议的"从 MQTT 平台拉取"已退役 —— 平台是把整份快照推下来)
+const platformImportGuard = /isPlatform.*平台档配置由平台下发/s.test(appJs);
 assertTrue(platformImportGuard, 'platform 档禁用导入 + toast 提示');
 
 // sniff 档允许导出（导出推断表数据）
