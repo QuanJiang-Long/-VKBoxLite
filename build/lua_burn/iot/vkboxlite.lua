@@ -71,10 +71,19 @@ return "null"
 end
 
 
+
+
+
+
+
+
+
+
 local _seq = 0
 function M.req_id(prefix, now)
 _seq = (_seq + 1) % 65536
-return format("%s-%x-%04x", prefix or "rq", math.floor(now or os.time()), _seq)
+local p = (tostring(prefix or "rq"):gsub("[^%w_%-]", "-"))
+return format("%s-%x-%04x", p, math.floor(now or os.time()), _seq)
 end
 
 

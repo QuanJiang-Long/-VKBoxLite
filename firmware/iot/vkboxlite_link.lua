@@ -135,6 +135,23 @@ local function now()
     return os.time()
 end
 
+-- 2020-09-13。开机时 RTC 还停在 2000-01-01(NTP 2.3s 才对时), 那个时间签出来的
+--   信封平台一律不认 —— 签帧/发帧前都用它挡一道。
+local CLOCK_MIN = 1600000000
+
+-- b.revision 存的是内容版本: 可能是数字, 也可能是 8 位十六进制串(rev(rows))。
+--   直接 tonumber 前者没问题, 后者在十进制下解析不出来 —— 兜一次 16 进制。
+--   (2026-12-08: 之前 config.report 的 actualRevision 一直是 0, 就是这个原因。)
+local function actual_rev(b)
+    local v = b and b.revision
+    if type(v) == "number" then return math.floor(v) end
+    if type(v) == "string" then
+        local n = tonumber(v) or tonumber(v, 16)
+        if n then return math.floor(n) end
+    end
+    return 0
+end
+
 local S = {
     want = false, task = nil, cli = nil,
     connected = false, subscribed = false,
@@ -339,7 +356,7 @@ function M.apply(b, parsed, reqId)
         res = vkboxlite.result(ctx, {
             status = "failed", code = "APPLY_FAILED",
             appliedVersion = tonumber(b.appliedVersion) or 0,
-            actualRevision = tonumber(b.revision) or 0,
+            actualRevision = actual_rev(b),
             detail = tostring(err),
         })
         log.warn("vkboxlite", "config.apply failed:", tostring(err))
@@ -427,7 +444,7 @@ function M.on_frame(topic, payload, holder)
             }, {
                 status = "failed", code = "INVALID_CONFIG",
                 appliedVersion = tonumber(b.appliedVersion) or 0,
-                actualRevision = tonumber(b.revision) or 0,
+                actualRevision = actual_rev(b),
                 detail = tostring(perr),
             }), "invalid"
         end
@@ -459,7 +476,7 @@ function M.on_frame(topic, payload, holder)
         }, {
             status = "applied", code = "OK",
             appliedVersion = tonumber(b.appliedVersion) or 0,
-            actualRevision = tonumber(b.revision) or 0,
+            actualRevision = actual_rev(b),
             generation = gen,
         }), "semantic"
     end
@@ -490,7 +507,9 @@ function M.report_frame(b)
         --   所以这里报的是【上次应用中平台下发的 targetVersion】。
         appliedVersion = tonumber(b.appliedVersion) or 0,
         -- actualRevision = 我们自己的内容版本(平台只存着当下一次下发的 base)
-        actualRevision = tonumber(b.revision) or 0,
+        --   b.revision 是 8 位十六进制串, tonumber 默认按十进制解析不出来,
+        --   所以再按 16 进制兜一次(否则永远报 0)。
+        actualRevision = actual_rev(b),
         generation = tonumber(b.generation) or 0,
     }))
 end
@@ -903,8 +922,9 @@ function M.prepare_node_register(rows, revision)
     local b = M.load_binding()
     if not b or not b.bindingId then return false, "unbound" end
     REG.rev = revision or b.revision or ""
+    local t = now()
     REG.envelope = vkboxlite.frame_node_register("node.register", {
-        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+        bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = t,
     }, {
         nodeKey = b.nodeKey,
         deviceName = b.nodeSn or b.nodeKey,
@@ -913,6 +933,7 @@ function M.prepare_node_register(rows, revision)
         rows = rows,
         revision = REG.rev,
     })
+    REG.issued = t
     REG.rows_n = #rows
     return true
 end
@@ -930,7 +951,7 @@ function M.node_register_rows() return REG.rows_n or 0 end
 --   缓存的那份注册报文(rows=0), 平台看到的永远是"这台设备一个点都没有"。
 --   调用方(iot)同时要把自己的 S.registered 清掉, 下一拍才会重造+重发。
 function M.invalidate_node_register()
-    REG.envelope, REG.rows_n, REG.rev = nil, 0, nil
+    REG.envelope, REG.rows_n, REG.rev, REG.issued = nil, 0, nil, nil
 end
 
 -- 发布(用缓存好的那一份; 没缓存就现造 —— 兜底)
@@ -944,6 +965,20 @@ function M.publish_node_register(rows, revision)
         if not rows or #rows == 0 then return false, "还没有备好的注册报文" end
         local ok, err = M.prepare_node_register(rows, revision)
         if not ok then return false, err end
+    end
+    -- ⚠️ 2026-12-08 真机(硬证据): 这份报文是【开机 0.73s】冻的, 那时 RTC 还在
+    --   2000-01-01(NTP 2.3s 才对时), 信封里 issuedAt/expiresAt 差了 27 年
+    --   (日志: pub request 8301B t=850015944s前) —— 平台直接判 INVALID_MESSAGE,
+    --   一帧死到底; 而且"重试只重发缓存"会让它一直死到重启。所以发之前查时间窗:
+    --   ① 时钟还没对(2000 年)不许发 ② 报文签得超过 240s(expiresAt 就是 +300s)不许发。
+    --   这种时候若给了 rows 就现造一份(那时钟已经对了), 没给就报 stale 让调用方补 rows。
+    local t = now()
+    if not REG.issued or t < CLOCK_MIN or REG.issued < CLOCK_MIN
+        or math.abs(t - REG.issued) > 240 then
+        if not rows or #rows == 0 then return false, "stale" end
+        local okp, errp = M.prepare_node_register(rows, revision)
+        if not okp then return false, errp end
+        if (now() or 0) < CLOCK_MIN then return false, "stale" end
     end
     local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
     return M.publish_raw(topic, REG.envelope)

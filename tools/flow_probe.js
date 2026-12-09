@@ -67,8 +67,12 @@ const nid = (p) => p + "-" + RUN + "-" + (++seq).toString().padStart(2, "0");
 const pend = new Map();   // requestId -> {resolve, op}
 const all = [];
 
+// --dotid: 故意用带点的 requestId(2026-12-08 真机复现用) —— 平台会回
+//   rejected/INVALID_MESSAGE + "requestId 非法 (合同 idCharset)"。
+const DOTID = has("dotid");
+
 function rpc(op, payload) {
-  const reqId = nid("rq-" + op.replace(/\./g, "-"));
+  const reqId = DOTID ? nid("rq-" + op) : nid("rq-" + op.replace(/\./g, "-"));
   const body = JSON.stringify({
     protocolVersion: 1,
     requestId: reqId,

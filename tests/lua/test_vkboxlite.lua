@@ -134,6 +134,23 @@ ok(env:find('"payload":{"preconfigurationSupported":true,"actualRevision":12,'
 ok(env:find('"reportedRevision"', 1, true) == nil, "不许再把平台应答字段当请求发")
 ok(env:find('"locallyModified"', 1, true) == nil, "不许再把平台应答字段当请求发(2)")
 
+-- 2026-12-08 真机: requestId 的字符集是合同硬约束, 不许带点。
+--   以前拿 operation 名当前缀 -> "node.register-…" / "config.report-…" 全被
+--   平台拒: {"requestId":null,"operation":null,"status":"rejected",
+--   "code":"INVALID_MESSAGE","payload":{"message":"requestId 非法 (合同 idCharset)"}}
+--   后果是 node.register / config.report 从来没被受理过。
+do
+    local rid = vkboxlite.req_id("node.register", 1793600000)
+    ok(rid:find("%.", 1) == nil, "requestId 不许带点(合同 idCharset)")
+    ok(rid:find("^node%-register%-%x+%-%d+$") ~= nil, "点被换成 '-' 且格式不变: " .. rid)
+    -- 不显式给 reqId 时, 前缀就是 operation 名 -> 必须同样净化
+    local env2 = vkboxlite.envelope("config.report",
+        { bindingId = "b-1", credentialVersion = 3, now = 1793600000 },
+        vkboxlite.payload_config_report({ actualRevision = 12, appliedVersion = 12, generation = 3 }))
+    ok(env2:find('"requestId":"config%-report%-%x+%-%d+"') ~= nil,
+        "config.report 的 requestId 也不许带点")
+end
+
 -- receipt.query: 连上问一次"平台收到我的数据没有"
 local rq = vkboxlite.frame_receipt_query(
     { bindingId = "b-1", credentialVersion = 3, reqId = "rq-r1" }, 1793600000)

@@ -589,7 +589,8 @@ local function platform_tick()
                     --   造一次要 ~30KB 零散分配(解码 24KB + 整帧 8KB), 绝不能每拍
                     --   都试 —— 每失败一次就把池子啃掉一块。
                     local t = (os.time and os.time()) or 0
-                    if (S.reg_try_at or 0) + 30 <= t then
+                    -- 时钟没对(2000 年)就别签 —— 签出来平台判 INVALID_MESSAGE
+                    if t >= 1600000000 and (S.reg_try_at or 0) + 30 <= t then
                         S.reg_try_at = t
                         local rows = declared_rows()
                         local pok, okp, errp = pcall(lk.prepare_node_register, rows,
@@ -607,6 +608,20 @@ local function platform_tick()
                 end
             else
                 local okr, errr = lk.publish_node_register(nil, nil)
+                -- ⚠️ 2026-12-08: 缓存的那份是【开机 0.73s】造的, 那时还没对时,
+                --   信封里的 issuedAt 差 27 年 -> 平台 INVALID_MESSAGE, 而且
+                --   "重试只重发缓存"会让它一直死到重启。这里收到 stale 就现造
+                --   一份(此刻钟已对, rows 走 declared_rows 零分配)。
+                if not okr and errr == "stale" then
+                    local rows = declared_rows()
+                    local codec2 = get_codec()
+                    if rows and #rows > 0 and codec2 then
+                        log.info("iot", "node.register 时间窗旧了, 现造一份重发 rows=" .. tostring(#rows)
+                            .. " t=" .. tostring(os.time()))
+                        okr, errr = lk.publish_node_register(rows, codec2.revision(rows))
+                        if okr then S.reg_ready = true end
+                    end
+                end
                 if okr then
                     S.registered = true
                     log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
@@ -863,6 +878,14 @@ function M.set_manual(on, mode)
         --   里那一份, 不再有大块分配 —— 原来每次现造(28KB 左右的零散分配),
         --   启动瞬间分配不够就每拍重试一次、每重试一次把池子啃一块, 越试越糟。
         local lkp = get_link()
+        -- ⚠️ 2026-12-08: 开机 0.7s 时 RTC 还在 2000-01-01(NTP 2.3s 才对时),
+        --   这时签出来的信封 issuedAt/expiresAt 差 27 年, 平台直接判 INVALID_MESSAGE
+        --   (真机日志: pub request 8301B t=850015944s前)。宁可不签, 等连上
+        --   (那时钟已经对了)由 tick 现签一份 —— 那时池子也还有几十 KB。
+        if lkp and ((os.time and os.time()) or 0) < 1600000000 then
+            log.info("iot", "时钟还没对(2000 年): node.register 留到连上再签")
+            lkp = nil
+        end
         if lkp and type(lkp.prepare_node_register) == "function" then
             local codecp = get_codec()
             if codecp then

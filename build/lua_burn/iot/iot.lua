@@ -589,7 +589,8 @@ else
 
 
 local t = (os.time and os.time()) or 0
-if (S.reg_try_at or 0) + 30 <= t then
+
+if t >= 1600000000 and (S.reg_try_at or 0) + 30 <= t then
 S.reg_try_at = t
 local rows = declared_rows()
 local pok, okp, errp = pcall(lk.prepare_node_register, rows,
@@ -607,6 +608,20 @@ end
 end
 else
 local okr, errr = lk.publish_node_register(nil, nil)
+
+
+
+
+if not okr and errr == "stale" then
+local rows = declared_rows()
+local codec2 = get_codec()
+if rows and #rows > 0 and codec2 then
+log.info("iot", "node.register 时间窗旧了, 现造一份重发 rows=" .. tostring(#rows)
+.. " t=" .. tostring(os.time()))
+okr, errr = lk.publish_node_register(rows, codec2.revision(rows))
+if okr then S.reg_ready = true end
+end
+end
 if okr then
 S.registered = true
 log.info("iot", "node.register 已发, node=" .. tostring(S.node_key or "") ..
@@ -863,6 +878,14 @@ collectgarbage("collect")
 
 
 local lkp = get_link()
+
+
+
+
+if lkp and ((os.time and os.time()) or 0) < 1600000000 then
+log.info("iot", "时钟还没对(2000 年): node.register 留到连上再签")
+lkp = nil
+end
 if lkp and type(lkp.prepare_node_register) == "function" then
 local codecp = get_codec()
 if codecp then

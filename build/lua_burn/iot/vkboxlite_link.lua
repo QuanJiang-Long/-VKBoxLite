@@ -135,6 +135,23 @@ if f then return f() end
 return os.time()
 end
 
+
+
+local CLOCK_MIN = 1600000000
+
+
+
+
+local function actual_rev(b)
+local v = b and b.revision
+if type(v) == "number" then return math.floor(v) end
+if type(v) == "string" then
+local n = tonumber(v) or tonumber(v, 16)
+if n then return math.floor(n) end
+end
+return 0
+end
+
 local S = {
 want = false, task = nil, cli = nil,
 connected = false, subscribed = false,
@@ -339,7 +356,7 @@ S.failed = S.failed + 1
 res = vkboxlite.result(ctx, {
 status = "failed", code = "APPLY_FAILED",
 appliedVersion = tonumber(b.appliedVersion) or 0,
-actualRevision = tonumber(b.revision) or 0,
+actualRevision = actual_rev(b),
 detail = tostring(err),
 })
 log.warn("vkboxlite", "config.apply failed:", tostring(err))
@@ -427,7 +444,7 @@ credentialVersion = b.credVer or 1,
 }, {
 status = "failed", code = "INVALID_CONFIG",
 appliedVersion = tonumber(b.appliedVersion) or 0,
-actualRevision = tonumber(b.revision) or 0,
+actualRevision = actual_rev(b),
 detail = tostring(perr),
 }), "invalid"
 end
@@ -459,7 +476,7 @@ credentialVersion = b.credVer or 1, operation = "semantic.apply",
 }, {
 status = "applied", code = "OK",
 appliedVersion = tonumber(b.appliedVersion) or 0,
-actualRevision = tonumber(b.revision) or 0,
+actualRevision = actual_rev(b),
 generation = gen,
 }), "semantic"
 end
@@ -490,7 +507,9 @@ bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
 
 appliedVersion = tonumber(b.appliedVersion) or 0,
 
-actualRevision = tonumber(b.revision) or 0,
+
+
+actualRevision = actual_rev(b),
 generation = tonumber(b.generation) or 0,
 }))
 end
@@ -903,8 +922,9 @@ function M.prepare_node_register(rows, revision)
 local b = M.load_binding()
 if not b or not b.bindingId then return false, "unbound" end
 REG.rev = revision or b.revision or ""
+local t = now()
 REG.envelope = vkboxlite.frame_node_register("node.register", {
-bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = now(),
+bindingId = b.bindingId, credentialVersion = b.credVer or 1, now = t,
 }, {
 nodeKey = b.nodeKey,
 deviceName = b.nodeSn or b.nodeKey,
@@ -913,6 +933,7 @@ slaveAddr = tonumber(b.slave) or 1,
 rows = rows,
 revision = REG.rev,
 })
+REG.issued = t
 REG.rows_n = #rows
 return true
 end
@@ -930,7 +951,7 @@ function M.node_register_rows() return REG.rows_n or 0 end
 
 
 function M.invalidate_node_register()
-REG.envelope, REG.rows_n, REG.rev = nil, 0, nil
+REG.envelope, REG.rows_n, REG.rev, REG.issued = nil, 0, nil, nil
 end
 
 
@@ -944,6 +965,20 @@ if not REG.envelope then
 if not rows or #rows == 0 then return false, "还没有备好的注册报文" end
 local ok, err = M.prepare_node_register(rows, revision)
 if not ok then return false, err end
+end
+
+
+
+
+
+
+local t = now()
+if not REG.issued or t < CLOCK_MIN or REG.issued < CLOCK_MIN
+or math.abs(t - REG.issued) > 240 then
+if not rows or #rows == 0 then return false, "stale" end
+local okp, errp = M.prepare_node_register(rows, revision)
+if not okp then return false, errp end
+if (now() or 0) < CLOCK_MIN then return false, "stale" end
 end
 local topic = vkboxlite.topic(b.bindingId, b.credVer or 1, "request")
 return M.publish_raw(topic, REG.envelope)

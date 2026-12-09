@@ -1321,4 +1321,65 @@ not enough memory` → 连崩 → 重启。原因是换档时上一档的归一�
 
 单测 35/35 通过；前端不受影响（`E:BIND` 只是多了几个只读字段）。
 
+---
+
+## 15.16 v23：`requestId 非法 (合同 idCharset)` —— 一切平台侧怪现象的根因
+
+### 真机证据（v22-diag，开机 11:32:20）
+
+`node.register` 发出后 440ms，平台回了一帧完整的应答（v22-diag 特意把应答全文打进日志）：
+
+```json
+{"protocolVersion":1,"requestId":null,"bindingId":"84a53bf4-…","credentialVersion":3,
+ "operation":null,"status":"rejected","code":"INVALID_MESSAGE",
+ "payload":{"message":"requestId 非法 (合同 idCharset)"}}
+```
+
+- `requestId` / `operation` 都是 **null** —— 平台连“这是什么操作”都认不出来；
+- 合同对 `requestId` 有**字符集**约束，我们的 `requestId` 里带了**点**：
+
+```
+node.register-6b177a49-0001     ← 前缀是 operation 名，带点 ✗
+config.report-6b177a49-0002     ← 同样带点 ✗（所以它从来没被受理过）
+rq-receipt-6b177a49-0003        ← 前缀 rq-receipt，没有点 ✓（一直是好的）
+```
+
+平台自己签发的 id 是 32 位十六进制（`6a7d225d5e604c43bd043c5af25ad7f0`）。
+
+### 这解释了之前所有“平台不认”的现象
+
+| 现象 | 真相 |
+|---|---|
+| `config.report` 回了 `applied/OK` 但 `reportedRevision` 一直不动 | 那是 **PC 探针**（id 无点）的结果；设备的 `config.report` 每一帧都被拒 |
+| `node.register` 之后平台 `declaredRevision=null`、`lastAckedGeneration=0`、`syncState` 卡 `pending_remote` | `node.register` 从未被处理 |
+| 遥测、`receipt.query` 都正常 | 遥测没有 `requestId`；`receipt.query` 的 id 无点 |
+
+### 第二个真问题：注册报文的时间窗是 27 年前的
+
+同一轮日志里：
+
+```
+pub request 8301B t=850015944s前 {"nodes":[{"nodeKey":"nk-1",…
+```
+
+`850015944s ≈ 26.9 年` → `issuedAt ≈ 2000-01-01`。因为这份报文是**开机 0.73s** 就造好缓存的，
+那时 RTC 还没被 NTP 校准（3.4s 才 `TIME_SYNC`）。而设计是“重试只重发缓存的那一份”，
+于是这一帧会带着 2000 年的时间窗一路重发到重启。
+
+### v23 改动
+
+| 文件 | 改动 |
+|---|---|
+| `iot/vkboxlite.lua` | `req_id()` 把前缀里非 `[%w_-]` 的字符换成 `-`（`node.register` → `node-register`）。点没了，字符集合法 |
+| `iot/vkboxlite_link.lua` | 新增 `CLOCK_MIN=1600000000`（2020-09）；`prepare_node_register` 记 `REG.issued`；`publish_node_register` 发之前查两道：① 时钟 < 2020（没对时）不发 ② 报文签得超过 240s（`expiresAt` 是 +300s）不发 —— 给了 `rows` 就**现签一份**，没给就报 `stale` |
+| `iot/iot.lua` | 开机 0.7s 若还没对时，**不签**注册报文（日志：`时钟还没对(2000 年): node.register 留到连上再签`），等连上后由 tick 现签；tick 的 30s 重签路径同样加了时钟门槛；收到 `stale` 就拿 `declared_rows()` 现签重发并打日志 |
+| `tools/flow_probe.js` | 新增 `--dotid`：故意发带点的 `requestId`，用来在 PC 上复现该拒绝 |
+| `tools/con_cmd.js` | 新增：单串口发控制台指令（`node tools\con_cmd.js --port COM4 "R:INFO"`） |
+
+`actualRevision` 顺带修成能解析十六进制：`b.revision` 是 8 位 hex（`rev(rows)`），
+`tonumber("a1b2c3d4")` 得 nil 所以以前一直报 0；现在 `tonumber(v, 16)` 兜一次。
+
+单测 35/35（新增：`req_id` 不许带点、`config.report` 的 id 不许带点、
+时钟没对/签过 240s 一律不发且能自愈重签）。
+
 

@@ -195,8 +195,7 @@ if body then
     -- 5. 非 command 面
     local _, _, act4 = link.on_frame("$vkbox/v1/b/x/c/1/request", body)
     eq(act4, "topic", "request 面不算下行指令")
-    -- 5b. response 面 = 平台对我们 RPC 的应答(2026-12-08 新增, 以前根本没订)
-    link.S.last_rpc, link.S.desired_version, link.S.reported_rev = nil, nil, nil
+    -- 5b. response 面 = 平台对我们 RPC 的应答(2026-12-08 新增, 以前根本没订)    link.S.last_rpc, link.S.desired_version, link.S.reported_rev = nil, nil, nil
     local _, _, actr = link.on_frame("$vkbox/v1/b/" .. b.bindingId .. "/c/2/response",
         '{"protocolVersion":1,"requestId":"rq-1","operation":"config.report","status":"applied",'
         .. '"code":"OK","payload":{"reportedRevision":1001,"appliedVersion":12,"desiredVersion":12,'
@@ -275,6 +274,28 @@ ok(cap[2][2]:find('"operation":"node.register"', 1, true) ~= nil, "node.register
 -- 未连接时发布一律失败
 link.S.connected = false
 ok(not link.publish_telemetry({}, "nk-1"), "断线不得发布")
+
+-- ---------- 8. 注册报文的时间窗(2026-12-08 真机根因) ----------
+-- 真机日志: pub request 8301B t=850015944s前 —— 注册报文是【开机 0.73s】造的, 那时
+--   RTC 还在 2000-01-01(NTP 2.3s 才对时), 平台判 INVALID_MESSAGE; 而"重试只重发
+--   缓存"会让它一直死到重启。现在发之前查两道: 时钟没对不发、签得超过 240s 重造。
+do
+    local t0 = 1793600000
+    link.S.connected = true
+    link._set_deps({ now = function() return t0 end })
+    ok(link.prepare_node_register(rows, "abc"), "按 T 签一份注册报文")
+    ok(link.publish_node_register(nil, nil), "同一分钟发得出去")
+    link._set_deps({ now = function() return t0 + 600 end })
+    local okp, errp = link.publish_node_register(nil, nil)
+    ok(not okp, "签过 10 分钟后不许再发(expiresAt 早过了)")
+    eq(errp, "stale", "拒发要报 stale, 调用方据此补 rows 重造")
+    ok(link.publish_node_register(rows, "abc"), "给了 rows 就现造一份, 能发")
+    -- 开机 0.73s: RTC 还是 2000-01-01 —— 签出来平台不认, 一律不发
+    link._set_deps({ now = function() return 946684800 end })
+    ok(not link.publish_node_register(rows, "abc"), "时钟没对(2000 年)不许签/发")
+    link._set_deps({ now = function() return os.time() end })
+    link.S.connected = false
+end
 
 if fails > 0 then
     print(string.format("FAIL: 共 %d 项", fails))

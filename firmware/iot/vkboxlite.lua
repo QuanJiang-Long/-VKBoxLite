@@ -71,10 +71,19 @@ function M.jnum(v)
 end
 
 -- requestId: 平台只要求唯一, 32 位以内。时间 + 序号足够
+-- ⚠️ 2026-12-08 真机(硬证据): 合同的 idCharset 不含【点】。以前拿 operation 名
+--   当前缀, 生成的 "node.register-…" / "config.report-…" 全被平台拒:
+--   {"requestId":null,"operation":null,"status":"rejected","code":"INVALID_MESSAGE",
+--    "payload":{"message":"requestId 非法 (合同 idCharset)"}}
+--   —— 也就是说 node.register / config.report 从来没被受理过, 平台侧
+--   declaredRevision/reportedRevision 一直空、syncState 卡 pending_remote 的
+--   真正原因就在这一行。(receipt.query 用 rq-receipt 前缀, 没有点, 一直是好的。)
+--   统一把非法字符换成 '-': 字母数字/下划线/减号, 和平台自己签的 id 同构。
 local _seq = 0
 function M.req_id(prefix, now)
     _seq = (_seq + 1) % 65536
-    return format("%s-%x-%04x", prefix or "rq", math.floor(now or os.time()), _seq)
+    local p = (tostring(prefix or "rq"):gsub("[^%w_%-]", "-"))
+    return format("%s-%x-%04x", p, math.floor(now or os.time()), _seq)
 end
 
 -- 平台 modbus.dataType <-> 固件 dtype (cfg/util 的词表)
